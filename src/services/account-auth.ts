@@ -32,7 +32,7 @@ export type EmailCodeChallenge = {
   maskedEmail?: string;
 };
 
-type Envelope<T> = { ok?: unknown; data?: T; error?: { code?: unknown; message?: unknown } };
+type Envelope<T> = { ok?: unknown; data?: T; error?: { code?: unknown; message?: unknown; retryAfterSeconds?: unknown } };
 type SessionListener = (session: AccountSession | undefined) => void;
 
 let session: AccountSession | undefined;
@@ -40,7 +40,7 @@ let loadingSession: Promise<AccountSession | undefined> | undefined;
 const listeners = new Set<SessionListener>();
 
 export class AccountAuthError extends Error {
-  constructor(message: string, readonly code: string, readonly status: number) {
+  constructor(message: string, readonly code: string, readonly status: number, readonly retryAfterSeconds?: number) {
     super(message);
     this.name = 'AccountAuthError';
   }
@@ -109,6 +109,8 @@ function readError<T>(status: number, envelope: Envelope<T>): never {
     typeof error?.message === 'string' ? error.message : '请求未完成，请重试。',
     typeof error?.code === 'string' ? error.code : 'request_failed',
     status,
+    typeof error?.retryAfterSeconds === 'number' && Number.isFinite(error.retryAfterSeconds)
+      && error.retryAfterSeconds > 0 ? Math.ceil(error.retryAfterSeconds) : undefined,
   );
 }
 
@@ -198,7 +200,7 @@ export async function getAccountAuthHeaders() {
   return { Authorization: `Bearer ${active.accessToken}` };
 }
 
-export async function requestCaptcha(purpose: 'register' | 'login'): Promise<CaptchaChallenge> {
+export async function requestCaptcha(purpose: 'register' | 'login' | 'reset'): Promise<CaptchaChallenge> {
   const response = await request<CaptchaChallenge>('/auth/captcha', 'POST', { purpose });
   if (response.status < 200 || response.status >= 300 || response.data.ok !== true
     || !response.data.data || typeof response.data.data.challengeId !== 'string'
@@ -239,6 +241,27 @@ export async function requestRegistrationEmailCode(
   return readEmailCodeChallenge(response.status, response.data);
 }
 
+export async function requestPasswordResetEmailCode(
+  email: string,
+  captchaChallengeId: string,
+  captchaX: number,
+): Promise<EmailCodeChallenge> {
+  const response = await request<EmailCodeChallenge>('/auth/password-reset/email-code', 'POST', {
+    email,
+    captcha: { challengeId: captchaChallengeId, x: captchaX },
+  }, undefined, 60_000);
+  return readEmailCodeChallenge(response.status, response.data);
+}
+
+export async function resetPasswordByEmail(email: string, emailChallengeId: string, emailCode: string) {
+  const response = await request('/auth/password-reset', 'POST', {
+    email, emailChallengeId, emailCode,
+  }, undefined, 75_000);
+  if (response.status < 200 || response.status >= 300 || response.data.ok !== true) {
+    readError(response.status, response.data);
+  }
+}
+
 export async function requestAccountDeletionEmailCode(password: string): Promise<EmailCodeChallenge> {
   const active = session ?? await restoreAccountSession();
   if (!active) throw new AccountAuthError('请先登录。', 'account_session_required', 401);
@@ -254,6 +277,36 @@ export async function requestAccountDeletionEmailCode(password: string): Promise
     throw new AccountAuthError('服务器返回的数据无法读取。', 'invalid_response', response.status);
   }
   return challenge;
+}
+
+export async function requestPasswordChangeEmailCode(currentPassword: string): Promise<EmailCodeChallenge> {
+  const active = session ?? await restoreAccountSession();
+  if (!active) throw new AccountAuthError('请先登录。', 'account_session_required', 401);
+  const response = await request<EmailCodeChallenge>(
+    '/auth/account/password-change-code', 'POST', { currentPassword }, active.accessToken, 60_000,
+  );
+  const challenge = readEmailCodeChallenge(response.status, response.data);
+  if (typeof challenge.maskedEmail !== 'string') {
+    throw new AccountAuthError('服务器返回的数据无法读取。', 'invalid_response', response.status);
+  }
+  return challenge;
+}
+
+export async function changeAccountPassword(
+  currentPassword: string,
+  newPassword: string,
+  confirmPassword: string,
+  emailChallengeId: string,
+  emailCode: string,
+) {
+  const active = session ?? await restoreAccountSession();
+  if (!active) throw new AccountAuthError('请先登录。', 'account_session_required', 401);
+  const response = await request('/auth/account/password', 'POST', {
+    currentPassword, newPassword, confirmPassword, emailChallengeId, emailCode,
+  }, active.accessToken);
+  if (response.status < 200 || response.status >= 300 || response.data.ok !== true) {
+    readError(response.status, response.data);
+  }
 }
 
 async function submitCredentials(

@@ -69,10 +69,12 @@ export default function LoginScreen() {
         {error ? <Text accessibilityLiveRegion="polite" style={styles.error}>{error}</Text> : null}
         <Button label="登录" onPress={() => void submit()} disabled={busy} loading={busy} loadingLabel="正在登录" />
       </View>
+      <Pressable accessibilityRole="button" onPress={() => router.push('/auth/forgot-password')} style={styles.link}>
+        <Text style={styles.linkText}>忘记密码？</Text>
+      </Pressable>
       <Pressable accessibilityRole="button" onPress={() => router.push('/auth/register')} style={styles.link}>
         <Text style={styles.linkText}>还没有账号？创建账号</Text>
       </Pressable>
-      <Text style={styles.notice}>本应用不提供密码找回，请妥善保管登录密码。</Text>
     </Screen>
   );
 }
@@ -86,6 +88,5 @@ const styles = StyleSheet.create({
   input: { minHeight: 48, borderRadius: 14, borderWidth: 1, borderColor: colors.border, backgroundColor: colors.surface, color: colors.textPrimary, paddingHorizontal: 14, fontSize: 15 },
   link: { alignItems: 'center', paddingVertical: 6 },
   linkText: { color: colors.brandStrong, fontSize: 14, fontWeight: '600' },
-  notice: { color: colors.textMuted, fontSize: 12, lineHeight: 18, textAlign: 'center' },
   error: { color: colors.danger, fontSize: 13, lineHeight: 20 },
 });

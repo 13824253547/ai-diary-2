@@ -65,4 +65,24 @@ describe('EmailVerificationMailer', () => {
       });
     expect(transport.close).toHaveBeenCalledTimes(1);
   });
+
+  test('sends reset codes and generated credentials only to the verified address', async () => {
+    await mailer.sendCode('member@example.com', '123456', 'reset');
+    await mailer.sendResetPassword('member@example.com', 'travel_user', 'new-password-example');
+    expect(transport.sendMail).toHaveBeenNthCalledWith(1, expect.objectContaining({
+      to: 'member@example.com', subject: 'AI旅行日记密码找回验证码', text: expect.stringContaining('123456'),
+    }));
+    expect(transport.sendMail).toHaveBeenNthCalledWith(2, expect.objectContaining({
+      to: 'member@example.com', subject: 'AI旅行日记新登录密码',
+      text: expect.stringContaining('new-password-example'),
+    }));
+    expect(transport.sendMail.mock.calls[1][0].text).toContain('travel_user');
+  });
+
+  test('sends a dedicated password change verification code', async () => {
+    await mailer.sendCode('member@example.com', '123456', 'change');
+    expect(transport.sendMail).toHaveBeenCalledWith(expect.objectContaining({
+      to: 'member@example.com', subject: 'AI旅行日记修改密码验证码', text: expect.stringContaining('123456'),
+    }));
+  });
 });

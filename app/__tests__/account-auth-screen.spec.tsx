@@ -1,6 +1,7 @@
 import React from 'react';
 import { fireEvent, render, waitFor } from '@testing-library/react-native';
 import RegisterScreen from '../auth/register';
+import { clearEmailCodeCooldowns } from '../../src/hooks/use-email-code-cooldown';
 import {
   AccountAuthError,
   registerAccount,
@@ -47,6 +48,7 @@ jest.mock('../../src/services/account-auth', () => ({
 describe('RegisterScreen email verification', () => {
   beforeEach(() => {
     jest.clearAllMocks();
+    clearEmailCodeCooldowns();
     jest.mocked(requestRegistrationEmailCode).mockResolvedValue({
       challengeId: 'email-register-1',
       expiresAt: new Date(Date.now() + 600_000).toISOString(),
@@ -73,6 +75,7 @@ describe('RegisterScreen email verification', () => {
         214,
       );
     });
+    expect(screen.getByRole('button', { name: '60秒后重新发送' }).props.accessibilityState.disabled).toBe(true);
     await fireEvent.changeText(screen.getByLabelText('邮箱验证码'), '001234');
     await fireEvent.press(screen.getByRole('button', { name: '创建账号' }));
 
@@ -85,6 +88,21 @@ describe('RegisterScreen email verification', () => {
         '001234',
       );
     });
+  });
+
+  test('shows an already registered email error without claiming that a code was sent', async () => {
+    jest.mocked(requestRegistrationEmailCode).mockRejectedValueOnce(
+      new AccountAuthError('该邮箱已注册，请直接登录或找回密码。', 'email_already_registered', 409),
+    );
+    const screen = await render(<RegisterScreen />);
+    await fireEvent.changeText(screen.getByLabelText('注册邮箱'), 'travel@example.com');
+    await fireEvent.press(screen.getByRole('button', { name: '发送邮箱验证码' }));
+    expect(screen.getByText('该邮箱已注册，请直接登录或找回密码。')).toBeTruthy();
+    expect(screen.queryByText(/验证码已发送至/)).toBeNull();
+    expect(screen.getByRole('button', { name: '发送邮箱验证码' }).props.accessibilityState.disabled).toBe(false);
+
+    await fireEvent.changeText(screen.getByLabelText('注册邮箱'), 'another@example.com');
+    expect(screen.queryByText('该邮箱已注册，请直接登录或找回密码。')).toBeNull();
   });
 
   test('allows retrying an incorrect email code without requesting a new challenge', async () => {

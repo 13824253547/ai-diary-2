@@ -4,6 +4,7 @@ import { useRouter } from 'expo-router';
 import { PuzzleCaptcha, type PuzzleCaptchaHandle } from '../../src/components/auth/puzzle-captcha';
 import { Button } from '../../src/components/common/button';
 import { Screen } from '../../src/components/layout/screen';
+import { useEmailCodeCooldown } from '../../src/hooks/use-email-code-cooldown';
 import {
   AccountAuthError,
   registerAccount,
@@ -19,26 +20,29 @@ export default function RegisterScreen() {
   const [emailCode, setEmailCode] = useState('');
   const [emailChallengeId, setEmailChallengeId] = useState('');
   const [emailCodeMessage, setEmailCodeMessage] = useState('');
+  const [emailCodeError, setEmailCodeError] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [busy, setBusy] = useState(false);
   const [sendingCode, setSendingCode] = useState(false);
   const [error, setError] = useState('');
+  const cooldown = useEmailCodeCooldown(`register:${email.trim().toLowerCase()}`);
 
   const sendEmailCode = async () => {
-    if (busy || sendingCode) return;
+    if (busy || sendingCode || cooldown.remaining > 0) return;
     const normalizedEmail = email.trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
-      setError('请输入有效邮箱地址。');
+      setEmailCodeError('请输入有效邮箱地址。');
       return;
     }
     const proof = captcha.current?.getProof();
     if (!proof) {
-      setError('请先完成图形验证。');
+      setEmailCodeError('请先完成图形验证。');
       return;
     }
     setSendingCode(true);
     setError('');
+    setEmailCodeError('');
     try {
       const challenge = await requestRegistrationEmailCode(
         normalizedEmail,
@@ -46,11 +50,20 @@ export default function RegisterScreen() {
         proof.x,
       );
       setEmailChallengeId(challenge.challengeId);
+      cooldown.start();
       setEmailCode('');
       setEmailCodeMessage(`验证码已发送至 ${normalizedEmail}，10分钟内有效。重发前需再次完成图形验证。`);
       await captcha.current?.refresh();
     } catch (caught) {
-      setError(caught instanceof AccountAuthError ? caught.message : '验证码发送失败，请重试。');
+      if (caught instanceof AccountAuthError && caught.code === 'email_code_cooldown' && caught.retryAfterSeconds) {
+        cooldown.start(caught.retryAfterSeconds);
+      }
+      if (caught instanceof AccountAuthError && caught.code === 'email_already_registered') {
+        setEmailChallengeId('');
+        setEmailCode('');
+        setEmailCodeMessage('');
+      }
+      setEmailCodeError(caught instanceof AccountAuthError ? caught.message : '验证码发送失败，请重试。');
       await captcha.current?.refresh();
     } finally {
       setSendingCode(false);
@@ -93,7 +106,7 @@ export default function RegisterScreen() {
   };
 
   return (
-    <Screen contentStyle={styles.content}>
+    <Screen keyboardInsets contentStyle={styles.content}>
       <View style={styles.brand}>
         <Text style={styles.title}>创建账号</Text>
         <Text style={styles.subtitle}>用账号保护并同步你的旅行回忆</Text>
@@ -121,6 +134,7 @@ export default function RegisterScreen() {
             setEmailChallengeId('');
             setEmailCode('');
             setEmailCodeMessage('');
+            setEmailCodeError('');
           }}
           placeholder="邮箱地址"
           placeholderTextColor={colors.textMuted}
@@ -153,12 +167,13 @@ export default function RegisterScreen() {
         />
         <PuzzleCaptcha ref={captcha} purpose="register" />
         <Button
-          label={emailChallengeId ? '重新发送邮箱验证码' : '发送邮箱验证码'}
+          label={cooldown.remaining > 0 ? `${cooldown.remaining}秒后重新发送` : emailChallengeId ? '重新发送邮箱验证码' : '发送邮箱验证码'}
           onPress={() => void sendEmailCode()}
-          disabled={busy || sendingCode}
+          disabled={busy || sendingCode || cooldown.remaining > 0}
           loading={sendingCode}
           loadingLabel="正在发送验证码"
         />
+        {emailCodeError ? <Text accessibilityLiveRegion="polite" style={styles.error}>{emailCodeError}</Text> : null}
         {emailCodeMessage ? <Text accessibilityLiveRegion="polite" style={styles.notice}>{emailCodeMessage}</Text> : null}
         <TextInput
           accessibilityLabel="邮箱验证码"
@@ -175,7 +190,7 @@ export default function RegisterScreen() {
           value={emailCode}
         />
         {error ? <Text accessibilityLiveRegion="polite" style={styles.error}>{error}</Text> : null}
-        <Text style={styles.warning}>邮箱用于验证注册和账号注销，不用于密码找回。忘记密码后将无法恢复账号及其中的数据。</Text>
+        <Text style={styles.warning}>邮箱用于注册验证、密码找回和账号注销，请确保能够接收邮件。</Text>
         <Button label="创建账号" onPress={() => void submit()} disabled={busy || sendingCode} loading={busy} loadingLabel="正在创建账号" />
       </View>
       <Pressable accessibilityRole="button" onPress={() => router.replace('/auth/login')} style={styles.link}>

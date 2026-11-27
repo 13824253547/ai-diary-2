@@ -16,7 +16,7 @@ describe('AccountAuthService', () => {
   let prisma: Record<string, any>;
   let assets: { deleteAccountAssets: jest.Mock };
   let generationPhotos: { clearOwner: jest.Mock };
-  let emailMailer: { sendCode: jest.Mock };
+  let emailMailer: { sendCode: jest.Mock; sendResetPassword: jest.Mock };
   let emailChallengeRow: Record<string, any> | undefined;
   let emailChallengeModel: Record<string, jest.Mock>;
   let service: AccountAuthService;
@@ -31,9 +31,13 @@ describe('AccountAuthService', () => {
   });
 
   beforeEach(() => {
+    const cooldowns = new Map<string, Date>();
     captchaRow = { id: '', purpose: 'register', targetX: 220 };
     emailChallengeRow = undefined;
-    emailMailer = { sendCode: jest.fn().mockResolvedValue(undefined) };
+    emailMailer = {
+      sendCode: jest.fn().mockResolvedValue(undefined),
+      sendResetPassword: jest.fn().mockResolvedValue(undefined),
+    };
     emailChallengeModel = {
       findFirst: jest.fn(async ({ where }) => {
         if (!emailChallengeRow
@@ -74,8 +78,12 @@ describe('AccountAuthService', () => {
       userAccount: {
         create: jest.fn(async ({ data }) => data),
         update: jest.fn(async ({ data }) => data),
+        updateMany: jest.fn().mockResolvedValue({ count: 1 }),
       },
       accountSession: {
+        findUnique: jest.fn().mockResolvedValue({
+          userId: 'user-1', expiresAt: new Date(Date.now() + 60_000), revokedAt: null,
+        }),
         deleteMany: jest.fn(),
         create: jest.fn(async ({ data }) => data),
       },
@@ -85,6 +93,27 @@ describe('AccountAuthService', () => {
       authRateLimit: {
         upsert: jest.fn().mockResolvedValue({ count: 1 }),
         update: jest.fn().mockResolvedValue({ count: 2 }),
+        updateMany: jest.fn(async ({ where, data }) => {
+          const expires = cooldowns.get(where.id);
+          if (!expires || (where.expiresAt instanceof Date
+            ? expires.getTime() !== where.expiresAt.getTime()
+            : expires > where.expiresAt.lte)) return { count: 0 };
+          cooldowns.set(where.id, data.expiresAt);
+          return { count: 1 };
+        }),
+        create: jest.fn(async ({ data }) => {
+          if (cooldowns.has(data.id)) throw { code: 'P2002' };
+          cooldowns.set(data.id, data.expiresAt);
+          return data;
+        }),
+        findUnique: jest.fn(async ({ where }) => {
+          const expiresAt = cooldowns.get(where.id);
+          return expiresAt ? { expiresAt } : null;
+        }),
+        deleteMany: jest.fn(async ({ where }) => {
+          if (cooldowns.get(where.id)?.getTime() === where.expiresAt.getTime()) cooldowns.delete(where.id);
+          return { count: 1 };
+        }),
       },
       captchaChallenge: {
         create: jest.fn(async ({ data }) => {
@@ -167,6 +196,85 @@ describe('AccountAuthService', () => {
     });
   });
 
+  test.each(['register', 'reset', 'delete', 'change'] as const)(
+    'enforces a rolling 60-second cooldown for %s across minute boundaries',
+    async purpose => {
+      jest.useFakeTimers().setSystemTime(new Date('2026-11-27T12:00:59.500Z'));
+      try {
+        const reserve = (service as unknown as {
+          reserveEmailCodeCooldown: (email: string, purpose: string) => Promise<unknown>;
+        }).reserveEmailCodeCooldown.bind(service);
+        await reserve('user@example.com', purpose);
+        jest.setSystemTime(new Date('2026-11-27T12:01:00.500Z'));
+        await expect(reserve('user@example.com', purpose)).rejects.toMatchObject({
+          response: { error: { code: 'email_code_cooldown', retryAfterSeconds: 59 } },
+        });
+        jest.setSystemTime(new Date('2026-11-27T12:01:58.500Z'));
+        await expect(reserve('user@example.com', purpose)).rejects.toMatchObject({
+          response: { error: { retryAfterSeconds: 1 } },
+        });
+        jest.setSystemTime(new Date('2026-11-27T12:01:59.500Z'));
+        await expect(reserve('user@example.com', purpose)).resolves.toBeDefined();
+      } finally {
+        jest.useRealTimers();
+      }
+    },
+  );
+
+  test('allows only one concurrent cooldown reservation', async () => {
+    const reserve = (service as unknown as {
+      reserveEmailCodeCooldown: (email: string, purpose: string) => Promise<unknown>;
+    }).reserveEmailCodeCooldown.bind(service);
+    const results = await Promise.allSettled([
+      reserve('user@example.com', 'register'),
+      reserve('user@example.com', 'register'),
+    ]);
+    expect(results.filter(result => result.status === 'fulfilled')).toHaveLength(1);
+    expect(results.filter(result => result.status === 'rejected')).toHaveLength(1);
+  });
+
+  test('starts the full cooldown after a slow email delivery completes', async () => {
+    jest.useFakeTimers().setSystemTime(new Date('2026-11-27T12:00:00Z'));
+    try {
+      prisma.userAccount.findUnique.mockResolvedValue({
+        id: 'user-1', email: 'user@example.com', emailVerifiedAt: new Date(), passwordHash: 'old-hash',
+      });
+      emailMailer.sendCode.mockImplementationOnce(async () => {
+        jest.setSystemTime(new Date('2026-11-27T12:00:15Z'));
+      });
+      await service.requestPasswordChangeEmailCode('user-1', 'old-password', '127.0.0.1');
+      const reserve = (service as unknown as {
+        reserveEmailCodeCooldown: (email: string, purpose: string) => Promise<unknown>;
+      }).reserveEmailCodeCooldown.bind(service);
+      jest.setSystemTime(new Date('2026-11-27T12:00:25Z'));
+      await expect(reserve('user@example.com', 'change')).rejects.toMatchObject({
+        response: { error: { code: 'email_code_cooldown', retryAfterSeconds: 50 } },
+      });
+      jest.setSystemTime(new Date('2026-11-27T12:01:14Z'));
+      await expect(reserve('user@example.com', 'change')).rejects.toMatchObject({
+        response: { error: { code: 'email_code_cooldown', retryAfterSeconds: 1 } },
+      });
+      jest.setSystemTime(new Date('2026-11-27T12:01:15Z'));
+      await expect(reserve('user@example.com', 'change')).resolves.toBeDefined();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  test('applies cooldown to generic password reset responses', async () => {
+    prisma.userAccount.findUnique.mockResolvedValue(null);
+    const send = async () => {
+      const captcha = await service.createCaptcha('reset', '127.0.0.1');
+      const input = {
+        email: 'user@example.com', captcha: { challengeId: captcha.data.challengeId, x: captchaRow.targetX },
+      };
+      return service.requestPasswordResetEmailCode(input, '127.0.0.1');
+    };
+    await expect(send()).resolves.toMatchObject({ ok: true });
+    await expect(send()).rejects.toMatchObject({ response: { error: { code: 'email_code_cooldown' } } });
+    expect(emailMailer.sendCode).not.toHaveBeenCalled();
+  });
+
   test('consumes an incorrect puzzle answer and rejects replay', async () => {
     const challenge = await service.createCaptcha('register', '127.0.0.1');
     const input = {
@@ -232,6 +340,130 @@ describe('AccountAuthService', () => {
     expect(tx.userAccount.create).not.toHaveBeenCalled();
   });
 
+  test('does not issue a registration code for an already registered normalized email', async () => {
+    prisma.userAccount.findUnique.mockResolvedValue({ id: 'existing-user' });
+    const captcha = await service.createCaptcha('register', '127.0.0.1');
+    await expect(service.requestRegistrationEmailCode({
+      email: '  USER@EXAMPLE.COM  ',
+      captcha: { challengeId: captcha.data.challengeId, x: captchaRow.targetX },
+    }, '127.0.0.1')).rejects.toMatchObject({
+      status: 409,
+      response: { error: { code: 'email_already_registered', message: '该邮箱已注册，请直接登录或找回密码。' } },
+    });
+    expect(prisma.userAccount.findUnique).toHaveBeenCalledWith({
+      where: { email: 'user@example.com' }, select: { id: true },
+    });
+    expect(emailMailer.sendCode).not.toHaveBeenCalled();
+    expect(prisma.authRateLimit.create).not.toHaveBeenCalled();
+  });
+
+  test('rejects an email unique constraint conflict during registration', async () => {
+    const captcha = await service.createCaptcha('register', '127.0.0.1');
+    const challenge = await service.requestRegistrationEmailCode({
+      email: 'user@example.com', captcha: { challengeId: captcha.data.challengeId, x: captchaRow.targetX },
+    }, '127.0.0.1');
+    tx.userAccount.create.mockRejectedValueOnce({ code: 'P2002' });
+    await expect(service.register({
+      username: 'travel_user', email: 'user@example.com', password: 'secret-pass-123',
+      emailChallengeId: challenge.data.challengeId, emailCode: emailMailer.sendCode.mock.calls[0][1],
+    }, '127.0.0.1')).rejects.toMatchObject({ response: { error: { code: 'account_unavailable' } } });
+    expect(tx.accountSession.create).not.toHaveBeenCalled();
+  });
+
+  test('resets a verified account, emails a random password and revokes sessions', async () => {
+    prisma.userAccount.findUnique.mockResolvedValue({
+      id: 'user-1', username: 'travel_user', emailVerifiedAt: new Date(),
+    });
+    const captcha = await service.createCaptcha('reset', '127.0.0.1');
+    const challenge = await service.requestPasswordResetEmailCode({
+      email: ' USER@EXAMPLE.COM ', captcha: { challengeId: captcha.data.challengeId, x: captchaRow.targetX },
+    }, '127.0.0.1');
+    const code = emailMailer.sendCode.mock.calls[0][1];
+    expect(emailMailer.sendCode).toHaveBeenCalledWith('user@example.com', expect.any(String), 'reset');
+    const response = await service.resetPassword({
+      email: 'user@example.com', emailChallengeId: challenge.data.challengeId, emailCode: code,
+    }, '127.0.0.1');
+    const password = emailMailer.sendResetPassword.mock.calls[0][2] as string;
+    expect(password).toMatch(/^[ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789]{8}$/);
+    expect(emailMailer.sendResetPassword).toHaveBeenCalledWith('user@example.com', 'travel_user', password);
+    expect(tx.userAccount.updateMany).toHaveBeenCalledWith({
+      where: { id: 'user-1', email: 'user@example.com' },
+      data: { passwordHash: `argon2id-hash:${password}` },
+    });
+    expect(tx.accountSession.deleteMany).toHaveBeenCalledWith({ where: { userId: 'user-1' } });
+    expect(response).toEqual({ ok: true });
+    await expect(service.resetPassword({
+      email: 'user@example.com', emailChallengeId: challenge.data.challengeId, emailCode: code,
+    }, '127.0.0.1')).rejects.toMatchObject({ response: { error: { code: 'email_verification_failed' } } });
+    expect(emailMailer.sendResetPassword).toHaveBeenCalledTimes(1);
+  });
+
+  test('does not disclose whether a reset email exists', async () => {
+    const captcha = await service.createCaptcha('reset', '127.0.0.1');
+    const result = await service.requestPasswordResetEmailCode({
+      email: 'missing@example.com', captcha: { challengeId: captcha.data.challengeId, x: captchaRow.targetX },
+    }, '127.0.0.1');
+    expect(result).toMatchObject({ ok: true, data: { challengeId: expect.any(String), expiresAt: expect.any(String) } });
+    expect(emailMailer.sendCode).not.toHaveBeenCalled();
+    await expect(service.resetPassword({
+      email: 'missing@example.com', emailChallengeId: result.data.challengeId, emailCode: '123456',
+    }, '127.0.0.1')).rejects.toMatchObject({ response: { error: { code: 'email_verification_failed' } } });
+  });
+
+  test('does not allow a login puzzle to authorize a password reset', async () => {
+    prisma.userAccount.findUnique.mockResolvedValue({ id: 'user-1', emailVerifiedAt: new Date() });
+    const captcha = await service.createCaptcha('login', '127.0.0.1');
+    await expect(service.requestPasswordResetEmailCode({
+      email: 'user@example.com', captcha: { challengeId: captcha.data.challengeId, x: captchaRow.targetX },
+    }, '127.0.0.1')).rejects.toMatchObject({ response: { error: { code: 'captcha_failed' } } });
+    expect(emailMailer.sendCode).not.toHaveBeenCalled();
+  });
+
+  test('does not reset the password for an incorrect email code', async () => {
+    prisma.userAccount.findUnique.mockResolvedValue({
+      id: 'user-1', username: 'travel_user', emailVerifiedAt: new Date(),
+    });
+    const captcha = await service.createCaptcha('reset', '127.0.0.1');
+    const challenge = await service.requestPasswordResetEmailCode({
+      email: 'user@example.com', captcha: { challengeId: captcha.data.challengeId, x: captchaRow.targetX },
+    }, '127.0.0.1');
+    const correct = emailMailer.sendCode.mock.calls[0][1];
+    await expect(service.resetPassword({
+      email: 'user@example.com', emailChallengeId: challenge.data.challengeId,
+      emailCode: correct === '000000' ? '000001' : '000000',
+    }, '127.0.0.1')).rejects.toMatchObject({ response: { error: { code: 'email_verification_failed' } } });
+    expect(emailChallengeRow?.attemptCount).toBe(1);
+    expect(tx.userAccount.updateMany).not.toHaveBeenCalled();
+    expect(emailMailer.sendResetPassword).not.toHaveBeenCalled();
+  });
+
+  test('fails the reset transaction when password delivery fails', async () => {
+    prisma.userAccount.findUnique.mockResolvedValue({
+      id: 'user-1', username: 'travel_user', emailVerifiedAt: new Date(),
+    });
+    const captcha = await service.createCaptcha('reset', '127.0.0.1');
+    const challenge = await service.requestPasswordResetEmailCode({
+      email: 'user@example.com', captcha: { challengeId: captcha.data.challengeId, x: captchaRow.targetX },
+    }, '127.0.0.1');
+    emailMailer.sendResetPassword.mockRejectedValueOnce(new Error('delivery failed'));
+    await expect(service.resetPassword({
+      email: 'user@example.com', emailChallengeId: challenge.data.challengeId,
+      emailCode: emailMailer.sendCode.mock.calls[0][1],
+    }, '127.0.0.1')).rejects.toThrow('delivery failed');
+    expect(prisma.$transaction).toHaveBeenLastCalledWith(expect.any(Function), { maxWait: 10_000, timeout: 60_000 });
+  });
+
+  test('does not create a session if the password changed while login was in progress', async () => {
+    captchaRow = { id: 'login-challenge', purpose: 'login', targetX: 210 };
+    prisma.userAccount.findUnique.mockResolvedValue({ id: 'user-1', username: 'travel_user', passwordHash: 'old-hash' });
+    tx.userAccount.updateMany.mockResolvedValueOnce({ count: 0 });
+    await expect(service.login({
+      username: 'travel_user', password: 'secret-pass-123',
+      captcha: { challengeId: captchaRow.id, x: captchaRow.targetX },
+    }, '127.0.0.1')).rejects.toMatchObject({ response: { error: { code: 'invalid_credentials' } } });
+    expect(tx.accountSession.create).not.toHaveBeenCalled();
+  });
+
   test('rejects an expired registration email code', async () => {
     const captcha = await service.createCaptcha('register', '127.0.0.1');
     const challenge = await service.requestRegistrationEmailCode({
@@ -291,24 +523,17 @@ describe('AccountAuthService', () => {
     });
   });
 
-  test('returns the same registration challenge shape for an already registered email', async () => {
-    const requestCode = async () => {
-      const captcha = await service.createCaptcha('register', '127.0.0.1');
-      return service.requestRegistrationEmailCode({
-        email: 'travel@example.com',
-        captcha: { challengeId: captcha.data.challengeId, x: captchaRow.targetX },
-      }, '127.0.0.1');
-    };
-
-    const availableEmailResponse = await requestCode();
-    prisma.userAccount.findUnique.mockResolvedValueOnce({ id: 'user-existing' });
-    const registeredEmailResponse = await requestCode();
-
-    expect(Object.keys(registeredEmailResponse.data).sort())
-      .toEqual(Object.keys(availableEmailResponse.data).sort());
-    expect(registeredEmailResponse.data).not.toHaveProperty('email');
-    expect(registeredEmailResponse.data).not.toHaveProperty('code');
-    expect(emailMailer.sendCode).toHaveBeenCalledTimes(1);
+  test('requires a valid puzzle before revealing whether a registration email exists', async () => {
+    prisma.userAccount.findUnique.mockResolvedValue({ id: 'user-existing' });
+    const captcha = await service.createCaptcha('register', '127.0.0.1');
+    await expect(service.requestRegistrationEmailCode({
+      email: 'existing@example.com',
+      captcha: { challengeId: captcha.data.challengeId, x: captchaRow.targetX + 20 },
+    }, '127.0.0.1')).rejects.toMatchObject({
+      response: { error: { code: 'captcha_failed' } },
+    });
+    expect(prisma.userAccount.findUnique).not.toHaveBeenCalled();
+    expect(emailMailer.sendCode).not.toHaveBeenCalled();
   });
 
   test('does not send an account deletion code when the password is incorrect', async () => {
@@ -330,6 +555,79 @@ describe('AccountAuthService', () => {
       response: { error: { code: 'invalid_credentials' } },
     });
     expect(emailMailer.sendCode).not.toHaveBeenCalled();
+  });
+
+  test('changes a verified account password and keeps the active session', async () => {
+    prisma.userAccount.findUnique.mockResolvedValue({
+      id: 'user-1', email: 'user@example.com', emailVerifiedAt: new Date(), passwordHash: 'old-hash',
+    });
+    const challenge = await service.requestPasswordChangeEmailCode('user-1', 'old-password', '127.0.0.1');
+    const code = emailMailer.sendCode.mock.calls[0][1];
+    expect(emailMailer.sendCode).toHaveBeenCalledWith('user@example.com', expect.any(String), 'change');
+    expect(challenge.data.maskedEmail).toBe('u***@example.com');
+    const input = {
+      currentPassword: 'old-password', newPassword: 'new-password-123', confirmPassword: 'new-password-123',
+      emailChallengeId: challenge.data.challengeId, emailCode: code,
+    };
+    await expect(service.changePassword('user-1', 'session-1', input, '127.0.0.1')).resolves.toEqual({ ok: true });
+    expect(tx.userAccount.updateMany).toHaveBeenCalledWith({
+      where: { id: 'user-1', email: 'user@example.com', passwordHash: 'old-hash' },
+      data: { passwordHash: 'argon2id-hash:new-password-123' },
+    });
+    expect(tx.accountSession.deleteMany).toHaveBeenCalledWith({
+      where: { userId: 'user-1', id: { not: 'session-1' } },
+    });
+    expect(tx.emailVerificationChallenge.updateMany).toHaveBeenCalledWith({
+      where: { ownerUserId: 'user-1', purpose: 'reset', consumedAt: null },
+      data: { consumedAt: expect.any(Date) },
+    });
+    await expect(service.changePassword('user-1', 'session-1', input, '127.0.0.1'))
+      .rejects.toMatchObject({ response: { error: { code: 'email_verification_failed' } } });
+  });
+
+  test('rejects password change without a matching confirmation', async () => {
+    await expect(service.changePassword('user-1', 'session-1', {
+      currentPassword: 'old-password', newPassword: 'new-password-123', confirmPassword: 'wrong-password',
+      emailChallengeId: 'challenge', emailCode: '123456',
+    }, '127.0.0.1')).rejects.toMatchObject({ response: { error: { code: 'invalid_input' } } });
+    expect(tx.userAccount.updateMany).not.toHaveBeenCalled();
+  });
+
+  test('requires the correct old password before sending a change code', async () => {
+    prisma.userAccount.findUnique.mockResolvedValue({
+      id: 'user-1', email: 'user@example.com', emailVerifiedAt: new Date(), passwordHash: 'old-hash',
+    });
+    jest.mocked(argon2.verify).mockResolvedValueOnce(false);
+    await expect(service.requestPasswordChangeEmailCode('user-1', 'wrong-password', '127.0.0.1'))
+      .rejects.toMatchObject({ response: { error: { code: 'invalid_credentials' } } });
+    expect(emailMailer.sendCode).not.toHaveBeenCalled();
+  });
+
+  test('does not update a password for an incorrect change code', async () => {
+    prisma.userAccount.findUnique.mockResolvedValue({
+      id: 'user-1', email: 'user@example.com', emailVerifiedAt: new Date(), passwordHash: 'old-hash',
+    });
+    const challenge = await service.requestPasswordChangeEmailCode('user-1', 'old-password', '127.0.0.1');
+    const code = emailMailer.sendCode.mock.calls[0][1] === '000000' ? '000001' : '000000';
+    await expect(service.changePassword('user-1', 'session-1', {
+      currentPassword: 'old-password', newPassword: 'new-password-123', confirmPassword: 'new-password-123',
+      emailChallengeId: challenge.data.challengeId, emailCode: code,
+    }, '127.0.0.1')).rejects.toMatchObject({ response: { error: { code: 'email_verification_failed' } } });
+    expect(emailChallengeRow?.attemptCount).toBe(1);
+    expect(tx.userAccount.updateMany).not.toHaveBeenCalled();
+  });
+
+  test('rejects a stale session inside the password change transaction', async () => {
+    prisma.userAccount.findUnique.mockResolvedValue({
+      id: 'user-1', email: 'user@example.com', emailVerifiedAt: new Date(), passwordHash: 'old-hash',
+    });
+    const challenge = await service.requestPasswordChangeEmailCode('user-1', 'old-password', '127.0.0.1');
+    tx.accountSession.findUnique.mockResolvedValueOnce(null);
+    await expect(service.changePassword('user-1', 'stale-session', {
+      currentPassword: 'old-password', newPassword: 'new-password-123', confirmPassword: 'new-password-123',
+      emailChallengeId: challenge.data.challengeId, emailCode: emailMailer.sendCode.mock.calls[0][1],
+    }, '127.0.0.1')).rejects.toMatchObject({ response: { error: { code: 'account_session_invalid' } } });
+    expect(tx.accountSession.deleteMany).not.toHaveBeenCalled();
   });
 
   test('binds an account deletion email code to its account owner', async () => {
@@ -384,8 +682,8 @@ describe('AccountAuthService', () => {
     }, '127.0.0.1');
 
     expect(response.data.user.id).toBe('user-1');
-    expect(tx.userAccount.update).toHaveBeenCalledWith({
-      where: { id: 'user-1' },
+    expect(tx.userAccount.updateMany).toHaveBeenCalledWith({
+      where: { id: 'user-1', passwordHash: 'argon-hash' },
       data: { updatedAt: expect.any(Date) },
     });
     expect(tx.accountSession.deleteMany).toHaveBeenCalledWith({ where: { userId: 'user-1' } });

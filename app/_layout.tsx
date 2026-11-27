@@ -53,6 +53,7 @@ function AuthenticatedStack() {
     >
       <Stack.Screen name="auth/login" />
       <Stack.Screen name="auth/register" />
+      <Stack.Screen name="auth/forgot-password" />
       <Stack.Screen
         name="permission/photos"
         options={{

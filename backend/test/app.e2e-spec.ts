@@ -1,7 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import { Test } from '@nestjs/testing';
 import * as argon2 from 'argon2';
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { AppModule } from '../src/app.module';
 import { configureApiBodyParser } from '../src/common/api-body-parser';
@@ -26,6 +26,8 @@ describe('Backend foundation (e2e)', () => {
   const originalAuthSecret = process.env.ACCOUNT_AUTH_JWT_SECRET;
   const testAuthSecret = 'e2e-account-auth-secret-with-at-least-32-bytes';
   const sentEmailCodes: Array<{ email: string; code: string; purpose: string }> = [];
+  const sentResetPasswords: Array<{ email: string; username: string; password: string }> = [];
+  let failResetDelivery = false;
 
   function sessionIdFor(userId: string) {
     return userId === accountA ? 'session-e2e-a' : 'session-e2e-b';
@@ -111,6 +113,10 @@ describe('Backend foundation (e2e)', () => {
       sendCode: jest.fn(async (email: string, code: string, purpose: string) => {
         sentEmailCodes.push({ email, code, purpose });
       }),
+      sendResetPassword: jest.fn(async (email: string, username: string, password: string) => {
+        if (failResetDelivery) throw new Error('test delivery failure');
+        sentResetPasswords.push({ email, username, password });
+      }),
     };
     const moduleRef = await Test.createTestingModule({
       imports: [AppModule],
@@ -155,6 +161,8 @@ describe('Backend foundation (e2e)', () => {
     process.env.ACCOUNT_AUTH_JWT_SECRET = testAuthSecret;
     global.fetch = originalFetch;
     sentEmailCodes.length = 0;
+    sentResetPasswords.length = 0;
+    failResetDelivery = false;
     await store.reset();
     await prisma.authRateLimit.deleteMany();
   });
@@ -174,6 +182,123 @@ describe('Backend foundation (e2e)', () => {
       .expect(({ body }) => {
         expect(body.ok).toBe(true);
       });
+  });
+
+  it('enforces rolling email cooldowns atomically for concurrent requests', async () => {
+    if (!app.getHttpServer().listening) await app.listen(0, '127.0.0.1');
+    const email = `cooldown_${randomUUID()}@example.test`;
+    const captcha = async () => {
+      const response = await request(app.getHttpServer()).post('/api/auth/captcha')
+        .send({ purpose: 'register' }).expect(201);
+      const challengeId = response.body.data.challengeId as string;
+      const challenge = await prisma.captchaChallenge.findUniqueOrThrow({ where: { id: challengeId } });
+      return { challengeId, x: challenge.targetX };
+    };
+    const proofs = await Promise.all([captcha(), captcha()]);
+    const responses = await Promise.all(proofs.map(proof => request(app.getHttpServer())
+      .post('/api/auth/register/email-code').send({ email, captcha: proof })));
+    expect(responses.map(response => response.status).sort()).toEqual([201, 429]);
+    const blocked = responses.find(response => response.status === 429)!;
+    expect(blocked.body.error.code).toBe('email_code_cooldown');
+    expect(blocked.body.error.retryAfterSeconds).toBeGreaterThan(0);
+    expect(blocked.body.error.retryAfterSeconds).toBeLessThanOrEqual(60);
+    expect(sentEmailCodes.filter(item => item.email === email)).toHaveLength(1);
+
+    const cooldownId = createHmac('sha256', testAuthSecret)
+      .update(`email-code-cooldown-v2:register:${email}`).digest('hex');
+    const expired = new Date(Date.now() - 61_000);
+    await prisma.emailVerificationChallenge.update({
+      where: { email_purpose: { email, purpose: 'register' } }, data: { createdAt: expired },
+    });
+    await prisma.authRateLimit.update({ where: { id: cooldownId }, data: { expiresAt: expired } });
+    await request(app.getHttpServer()).post('/api/auth/register/email-code')
+      .send({ email, captcha: await captcha() }).expect(201);
+    expect(sentEmailCodes.filter(item => item.email === email)).toHaveLength(2);
+  });
+
+  it('changes a password with email verification and preserves the current session', async () => {
+    const id = randomUUID();
+    const sessionId = randomUUID();
+    const username = `change_${id.replace(/-/g, '').slice(0, 20)}`;
+    const email = `${username}@example.test`;
+    const oldPassword = 'old-test-password';
+    const newPassword = 'new-test-password';
+    const expiresAt = new Date(Date.now() + 3_600_000);
+    await prisma.userAccount.create({
+      data: { id, username, email, emailVerifiedAt: new Date(), passwordHash: await argon2.hash(oldPassword) },
+    });
+    await prisma.accountSession.create({ data: { id: sessionId, userId: id, expiresAt } });
+    const resetId = randomUUID();
+    await prisma.emailVerificationChallenge.create({
+      data: {
+        id: resetId, email, purpose: 'reset', ownerUserId: id,
+        codeHash: '0'.repeat(64), expiresAt,
+      },
+    });
+    const iat = Math.floor(Date.now() / 1000);
+    const token = `Bearer ${signAccountToken({ sub: id, sid: sessionId, iat, exp: iat + 3600 })}`;
+    try {
+      const challenge = await request(app.getHttpServer()).post('/api/auth/account/password-change-code')
+        .set('Authorization', token).send({ currentPassword: oldPassword }).expect(201);
+      const input = {
+        currentPassword: oldPassword, newPassword, confirmPassword: newPassword,
+        emailChallengeId: challenge.body.data.challengeId, emailCode: sentEmailCodes.at(-1)?.code,
+      };
+      await request(app.getHttpServer()).post('/api/auth/account/password')
+        .set('Authorization', token).send({ ...input, confirmPassword: 'wrong-confirmation' }).expect(400);
+      await request(app.getHttpServer()).post('/api/auth/account/password')
+        .set('Authorization', token).send({ ...input, emailCode: input.emailCode === '000000' ? '000001' : '000000' }).expect(400);
+      const before = await prisma.userAccount.findUniqueOrThrow({ where: { id } });
+      expect(await argon2.verify(before.passwordHash, oldPassword)).toBe(true);
+      await request(app.getHttpServer()).post('/api/auth/account/password')
+        .set('Authorization', token).send(input).expect(201);
+      const account = await prisma.userAccount.findUniqueOrThrow({ where: { id } });
+      expect(await argon2.verify(account.passwordHash, newPassword)).toBe(true);
+      expect(await argon2.verify(account.passwordHash, oldPassword)).toBe(false);
+      expect((await prisma.emailVerificationChallenge.findUniqueOrThrow({ where: { id: resetId } })).consumedAt).not.toBeNull();
+      await request(app.getHttpServer()).get('/api/auth/me').set('Authorization', token).expect(200);
+      await request(app.getHttpServer()).post('/api/auth/account/password')
+        .set('Authorization', token).send(input).expect(401);
+    } finally {
+      await prisma.emailVerificationChallenge.deleteMany({ where: { ownerUserId: id } });
+      await prisma.userAccount.deleteMany({ where: { id } });
+    }
+  });
+
+  it('rolls back a failed reset delivery and revokes the old session on success', async () => {
+    const id = randomUUID();
+    const username = `reset_${id.replace(/-/g, '').slice(0, 20)}`;
+    const email = `${username}@example.test`;
+    const originalHash = await argon2.hash('original-password-123');
+    await prisma.userAccount.create({
+      data: { id, username, email, emailVerifiedAt: new Date(), passwordHash: originalHash },
+    });
+    await prisma.accountSession.create({
+      data: { id: randomUUID(), userId: id, expiresAt: new Date(Date.now() + 60_000) },
+    });
+    try {
+      const captchaResponse = await request(app.getHttpServer()).post('/api/auth/captcha').send({ purpose: 'reset' }).expect(201);
+      const captchaId = captchaResponse.body.data.challengeId as string;
+      const captcha = await prisma.captchaChallenge.findUniqueOrThrow({ where: { id: captchaId } });
+      const issued = await request(app.getHttpServer()).post('/api/auth/password-reset/email-code')
+        .send({ email, captcha: { challengeId: captchaId, x: captcha.targetX } }).expect(201);
+      const challengeId = issued.body.data.challengeId as string;
+      const input = { email, emailChallengeId: challengeId, emailCode: sentEmailCodes.at(-1)?.code };
+      failResetDelivery = true;
+      await request(app.getHttpServer()).post('/api/auth/password-reset').send(input).expect(500);
+      expect((await prisma.userAccount.findUniqueOrThrow({ where: { id } })).passwordHash).toBe(originalHash);
+      expect((await prisma.emailVerificationChallenge.findUniqueOrThrow({ where: { id: challengeId } })).consumedAt).toBeNull();
+      expect(await prisma.accountSession.count({ where: { userId: id } })).toBe(1);
+      failResetDelivery = false;
+      await request(app.getHttpServer()).post('/api/auth/password-reset').send(input).expect(201);
+      const updated = await prisma.userAccount.findUniqueOrThrow({ where: { id } });
+      expect(await argon2.verify(updated.passwordHash, sentResetPasswords[0].password)).toBe(true);
+      expect(await prisma.accountSession.count({ where: { userId: id } })).toBe(0);
+      await request(app.getHttpServer()).post('/api/auth/password-reset').send(input).expect(400);
+    } finally {
+      await prisma.emailVerificationChallenge.deleteMany({ where: { email, purpose: 'reset' } });
+      await prisma.userAccount.deleteMany({ where: { id } });
+    }
   });
 
   it('registers, replaces the prior session on login, logs out and deletes the account', async () => {

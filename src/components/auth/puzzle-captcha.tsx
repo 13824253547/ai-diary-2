@@ -22,7 +22,7 @@ export type PuzzleCaptchaHandle = {
   refresh: () => Promise<void>;
 };
 
-type Props = { purpose: 'register' | 'login' };
+type Props = { purpose: 'register' | 'login' | 'reset' };
 
 const DESIGN_WIDTH = 320;
 const PUZZLE_HEIGHT = 160;

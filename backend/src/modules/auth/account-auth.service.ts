@@ -21,11 +21,13 @@ import { CAPTCHA_HEIGHT, CAPTCHA_PIECE_SIZE, CAPTCHA_WIDTH, chooseCaptchaPositio
 
 const CAPTCHA_TTL_MS = 2 * 60 * 1000;
 const EMAIL_CODE_TTL_MS = 10 * 60 * 1000;
+const EMAIL_CODE_COOLDOWN_MS = 60 * 1000;
 const EMAIL_CODE_MAX_ATTEMPTS = 5;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const USERNAME_PATTERN = /^[a-z0-9_]{4,32}$/;
+const RESET_PASSWORD_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
 
-type CaptchaPurpose = 'register' | 'login';
+type CaptchaPurpose = 'register' | 'login' | 'reset';
 
 function authError(code: string, message: string, status = 400) {
   const payload = { ok: false, error: { code, message, retryable: false } };
@@ -34,6 +36,13 @@ function authError(code: string, message: string, status = 400) {
   if (status === 429) return new HttpException(payload, HttpStatus.TOO_MANY_REQUESTS);
   if (status >= 500) return new ServiceUnavailableException(payload);
   return new BadRequestException(payload);
+}
+
+function emailCooldownError(retryAfterSeconds: number) {
+  return new HttpException({
+    ok: false,
+    error: { code: 'email_code_cooldown', message: '验证码发送过于频繁，请稍后再试。', retryable: true, retryAfterSeconds },
+  }, HttpStatus.TOO_MANY_REQUESTS);
 }
 
 function normalizeUsername(input: unknown) {
@@ -63,7 +72,7 @@ function normalizeEmail(input: unknown) {
 }
 
 function captchaPurpose(input: unknown): CaptchaPurpose | undefined {
-  return input === 'login' || input === 'register' ? input : undefined;
+  return input === 'login' || input === 'register' || input === 'reset' ? input : undefined;
 }
 
 @Injectable()
@@ -125,21 +134,80 @@ export class AccountAuthService implements OnModuleInit {
       throw authError('captcha_failed', '图形验证未通过，请重新验证。');
     }
     await this.checkRateLimit(`register-email:${request.email}`, 5, 60 * 60 * 1000);
-
     const existing = await this.prisma.userAccount.findUnique({
       where: { email: request.email },
       select: { id: true },
     });
     if (existing) {
+      throw authError('email_already_registered', '该邮箱已注册，请直接登录或找回密码。', 409);
+    }
+    const cooldown = await this.reserveEmailCodeCooldown(request.email, 'register');
+    return this.issueEmailCode(request.email, 'register', undefined, cooldown);
+  }
+
+  async requestPasswordResetEmailCode(input: unknown, address: string) {
+    const request = this.readEmailCodeRequest(input);
+    await this.checkRateLimit(`reset-email-ip:${address}`, 10, 60 * 60 * 1000);
+    if (!await this.consumeCaptcha(request.challengeId, 'reset', request.x)) {
+      throw authError('captcha_failed', '图形验证未通过，请重新验证。');
+    }
+    await this.checkRateLimit(`reset-email:${request.email}`, 5, 60 * 60 * 1000);
+    const cooldown = await this.reserveEmailCodeCooldown(request.email, 'reset');
+    const account = await this.prisma.userAccount.findUnique({
+      where: { email: request.email },
+      select: { id: true, emailVerifiedAt: true },
+    });
+    if (!account?.emailVerifiedAt) {
+      await this.completeEmailCodeCooldown(cooldown);
       return {
         ok: true,
-        data: {
-          challengeId: randomUUID(),
-          expiresAt: new Date(Date.now() + EMAIL_CODE_TTL_MS).toISOString(),
-        },
+        data: { challengeId: randomUUID(), expiresAt: new Date(Date.now() + EMAIL_CODE_TTL_MS).toISOString() },
       };
     }
-    return this.issueEmailCode(request.email, 'register');
+    return this.issueEmailCode(request.email, 'reset', account.id, cooldown);
+  }
+
+  async resetPassword(input: unknown, address: string) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw authError('invalid_input', '密码找回请求无效。');
+    }
+    const value = input as Record<string, unknown>;
+    const email = normalizeEmail(value.email);
+    const challengeId = typeof value.emailChallengeId === 'string' && value.emailChallengeId.length <= 64
+      ? value.emailChallengeId : undefined;
+    const code = typeof value.emailCode === 'string' && /^\d{6}$/.test(value.emailCode)
+      ? value.emailCode : undefined;
+    if (!email || !challengeId || !code) throw authError('invalid_input', '请输入有效邮箱和验证码。');
+    await this.checkRateLimit(`reset-submit-ip:${address}`, 30, 60 * 60 * 1000);
+    await this.checkRateLimit(`reset-submit-email:${email}`, 10, 60 * 60 * 1000);
+    const account = await this.prisma.userAccount.findUnique({
+      where: { email },
+      select: { id: true, username: true, emailVerifiedAt: true },
+    });
+    if (!account?.emailVerifiedAt) {
+      throw authError('email_verification_failed', '邮箱验证码无效、已过期或已使用。');
+    }
+    const password = Array.from({ length: 8 }, () =>
+      RESET_PASSWORD_ALPHABET[randomInt(RESET_PASSWORD_ALPHABET.length)]).join('');
+    const passwordHash = await argon2.hash(password, {
+      type: argon2.argon2id, memoryCost: 19_456, timeCost: 2, parallelism: 1,
+    });
+    const reset = await this.prisma.$transaction(async tx => {
+      if (!await this.consumeEmailCode(tx, {
+        challengeId, email, purpose: 'reset', ownerUserId: account.id, code,
+      })) return false;
+      const updated = await tx.userAccount.updateMany({
+        where: { id: account.id, email },
+        data: { passwordHash },
+      });
+      if (updated.count !== 1) throw authError('email_verification_failed', '邮箱验证码无效、已过期或已使用。');
+      await tx.accountSession.deleteMany({ where: { userId: account.id } });
+      // Roll back the password and challenge if SMTP rejects the message.
+      await this.emailMailer.sendResetPassword(email, account.username, password);
+      return true;
+    }, { maxWait: 10_000, timeout: 60_000 });
+    if (!reset) throw authError('email_verification_failed', '邮箱验证码无效、已过期或已使用。');
+    return { ok: true };
   }
 
   async requestAccountDeletionEmailCode(userId: string, passwordInput: unknown, address: string) {
@@ -165,6 +233,77 @@ export class AccountAuthService implements OnModuleInit {
         maskedEmail: this.maskEmail(account.email),
       },
     };
+  }
+
+  async requestPasswordChangeEmailCode(userId: string, passwordInput: unknown, address: string) {
+    await this.checkRateLimit(`change-code-ip:${address}`, 10, 60 * 60 * 1000);
+    await this.checkRateLimit(`change-code-user:${userId}`, 5, 60 * 60 * 1000);
+    if (!validPassword(passwordInput)) throw authError('invalid_input', '请输入当前密码。');
+    const account = await this.prisma.userAccount.findUnique({
+      where: { id: userId },
+      select: { id: true, email: true, emailVerifiedAt: true, passwordHash: true },
+    });
+    if (!account || !await argon2.verify(account.passwordHash, passwordInput).catch(() => false)) {
+      throw authError('invalid_credentials', '当前密码不正确。', 401);
+    }
+    if (!account.emailVerifiedAt) throw authError('account_email_unverified', '该账号没有可用的已验证邮箱。');
+    const challenge = await this.issueEmailCode(account.email, 'change', userId);
+    return { ok: true, data: { ...challenge.data, maskedEmail: this.maskEmail(account.email) } };
+  }
+
+  async changePassword(userId: string, sessionId: string, input: unknown, address: string) {
+    await this.checkRateLimit(`change-password-ip:${address}`, 30, 60 * 60 * 1000);
+    await this.checkRateLimit(`change-password-user:${userId}`, 10, 60 * 60 * 1000);
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw authError('invalid_input', '修改密码请求无效。');
+    }
+    const value = input as Record<string, unknown>;
+    if (!validPassword(value.currentPassword) || !validPassword(value.newPassword)
+      || value.newPassword !== value.confirmPassword || value.newPassword === value.currentPassword
+      || typeof value.emailChallengeId !== 'string' || !value.emailChallengeId || value.emailChallengeId.length > 64
+      || typeof value.emailCode !== 'string' || !/^\d{6}$/.test(value.emailCode)) {
+      throw authError('invalid_input', '请检查当前密码、新密码和邮箱验证码。');
+    }
+    const account = await this.prisma.userAccount.findUnique({
+      where: { id: userId },
+      select: { id: true, email: true, emailVerifiedAt: true, passwordHash: true },
+    });
+    if (!account || !await argon2.verify(account.passwordHash, value.currentPassword).catch(() => false)) {
+      throw authError('invalid_credentials', '当前密码不正确。', 401);
+    }
+    if (!account.emailVerifiedAt) throw authError('account_email_unverified', '该账号没有可用的已验证邮箱。');
+    const passwordHash = await argon2.hash(value.newPassword, {
+      type: argon2.argon2id, memoryCost: 19_456, timeCost: 2, parallelism: 1,
+    });
+    const now = new Date();
+    const changed = await this.prisma.$transaction(async tx => {
+      if (!await this.consumeEmailCode(tx, {
+        challengeId: value.emailChallengeId as string,
+        email: account.email,
+        purpose: 'change',
+        ownerUserId: userId,
+        code: value.emailCode as string,
+      })) return false;
+      const updated = await tx.userAccount.updateMany({
+        where: { id: userId, email: account.email, passwordHash: account.passwordHash },
+        data: { passwordHash },
+      });
+      if (updated.count !== 1) throw authError('invalid_credentials', '当前密码不正确。', 401);
+      const session = await tx.accountSession.findUnique({
+        where: { id: sessionId }, select: { userId: true, expiresAt: true, revokedAt: true },
+      });
+      if (!session || session.userId !== userId || session.revokedAt || session.expiresAt <= now) {
+        throw authError('account_session_invalid', '登录状态已失效，请重新登录。', 401);
+      }
+      await tx.accountSession.deleteMany({ where: { userId, id: { not: sessionId } } });
+      await tx.emailVerificationChallenge.updateMany({
+        where: { ownerUserId: userId, purpose: 'reset', consumedAt: null },
+        data: { consumedAt: now },
+      });
+      return true;
+    });
+    if (!changed) throw authError('email_verification_failed', '邮箱验证码无效、已过期或已使用。');
+    return { ok: true };
   }
 
   async register(input: unknown, address: string) {
@@ -248,10 +387,11 @@ export class AccountAuthService implements OnModuleInit {
     const sessionId = randomUUID();
     const expiresAt = new Date(now.getTime() + SESSION_TTL_MS);
     await this.prisma.$transaction(async tx => {
-      await tx.userAccount.update({
-        where: { id: account.id },
+      const updated = await tx.userAccount.updateMany({
+        where: { id: account.id, passwordHash: account.passwordHash },
         data: { updatedAt: now },
       });
+      if (updated.count !== 1) throw authError('invalid_credentials', '用户名或密码不正确。', 401);
       await tx.accountSession.deleteMany({ where: { userId: account.id } });
       await tx.accountSession.create({ data: { id: sessionId, userId: account.id, expiresAt } });
     });
@@ -450,16 +590,10 @@ export class AccountAuthService implements OnModuleInit {
     email: string,
     purpose: EmailVerificationPurpose,
     ownerUserId?: string,
+    reservation?: { id: string; expiresAt: Date },
   ) {
     const now = new Date();
-    await this.checkRateLimit(`email-code-cooldown:${purpose}:${email}`, 1, 60_000);
-    const existing = await this.prisma.emailVerificationChallenge.findUnique({
-      where: { email_purpose: { email, purpose } },
-      select: { createdAt: true },
-    });
-    if (existing && now.getTime() - existing.createdAt.getTime() < 60_000) {
-      throw authError('rate_limited', '验证码发送过于频繁，请稍后再试。', 429);
-    }
+    const cooldown = reservation ?? await this.reserveEmailCodeCooldown(email, purpose);
     const challengeId = randomUUID();
     const code = randomInt(0, 1_000_000).toString().padStart(6, '0');
     const expiresAt = new Date(now.getTime() + EMAIL_CODE_TTL_MS);
@@ -490,12 +624,59 @@ export class AccountAuthService implements OnModuleInit {
       await this.emailMailer.sendCode(email, code, purpose);
     } catch (error) {
       await this.prisma.emailVerificationChallenge.deleteMany({ where: { id: challengeId } });
+      await this.prisma.authRateLimit.deleteMany({ where: { id: cooldown.id, expiresAt: cooldown.expiresAt } });
       throw error;
     }
+    await this.completeEmailCodeCooldown(cooldown);
     return {
       ok: true,
       data: { challengeId, expiresAt: expiresAt.toISOString() },
     };
+  }
+
+  private async completeEmailCodeCooldown(cooldown: { id: string; expiresAt: Date }) {
+    await this.prisma.authRateLimit.updateMany({
+      where: { id: cooldown.id, expiresAt: cooldown.expiresAt },
+      data: { expiresAt: new Date(Date.now() + EMAIL_CODE_COOLDOWN_MS) },
+    });
+  }
+
+  private async reserveEmailCodeCooldown(email: string, purpose: EmailVerificationPurpose) {
+    const secret = process.env.ACCOUNT_AUTH_JWT_SECRET;
+    if (!secret || Buffer.byteLength(secret) < 32) {
+      throw new ServiceUnavailableException({
+        ok: false, error: { code: 'auth_unavailable', message: '账号服务暂不可用。', retryable: false },
+      });
+    }
+    const now = new Date();
+    const id = createHmac('sha256', secret).update(`email-code-cooldown-v2:${purpose}:${email}`).digest('hex');
+    const active = await this.prisma.authRateLimit.findUnique({ where: { id }, select: { expiresAt: true } });
+    if (active && active.expiresAt > now) {
+      throw emailCooldownError(Math.ceil((active.expiresAt.getTime() - now.getTime()) / 1000));
+    }
+    const existing = await this.prisma.emailVerificationChallenge.findUnique({
+      where: { email_purpose: { email, purpose } },
+      select: { createdAt: true },
+    });
+    if (existing) {
+      const remaining = existing.createdAt.getTime() + EMAIL_CODE_COOLDOWN_MS - now.getTime();
+      if (remaining > 0) throw emailCooldownError(Math.ceil(remaining / 1000));
+    }
+    const expiresAt = new Date(now.getTime() + EMAIL_CODE_COOLDOWN_MS);
+    const updated = await this.prisma.authRateLimit.updateMany({
+      where: { id, expiresAt: { lte: now } },
+      data: { count: 1, expiresAt },
+    });
+    if (updated.count === 1) return { id, expiresAt };
+    try {
+      await this.prisma.authRateLimit.create({ data: { id, count: 1, expiresAt } });
+      return { id, expiresAt };
+    } catch (error) {
+      if ((error as { code?: unknown })?.code !== 'P2002') throw error;
+      const competing = await this.prisma.authRateLimit.findUnique({ where: { id }, select: { expiresAt: true } });
+      const remaining = competing ? competing.expiresAt.getTime() - Date.now() : EMAIL_CODE_COOLDOWN_MS;
+      throw emailCooldownError(Math.max(1, Math.ceil(remaining / 1000)));
+    }
   }
 
   private async consumeEmailCode(

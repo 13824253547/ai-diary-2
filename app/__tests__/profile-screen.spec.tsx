@@ -7,6 +7,7 @@ import { useAppStore } from '../../src/store/use-app-store';
 import type { AppStore } from '../../src/store/use-app-store';
 import type { DiaryItem } from '../../src/types/diary';
 import * as accountAuth from '../../src/services/account-auth';
+import { clearEmailCodeCooldowns } from '../../src/hooks/use-email-code-cooldown';
 
 const mockRouter = {
   push: jest.fn(),
@@ -106,6 +107,7 @@ describe('Profile screen monthly entry', () => {
   beforeEach(() => {
     resetAppStore();
     jest.clearAllMocks();
+    clearEmailCodeCooldowns();
   });
 
   test('uses real monthly groups instead of fixed demo month params', async () => {
@@ -168,6 +170,12 @@ describe('Profile screen monthly entry', () => {
     openURL.mockRestore();
   });
 
+  test('opens password change from the personal profile', async () => {
+    const screen = await render(<ProfileScreen />);
+    await fireEvent.press(screen.getByRole('button', { name: '修改密码' }));
+    expect(mockRouter.push).toHaveBeenCalledWith('/profile/change-password');
+  });
+
   test('requires a password and email code before requesting account deletion', async () => {
     const requestCode = jest.spyOn(accountAuth, 'requestAccountDeletionEmailCode').mockResolvedValue({
       challengeId: 'delete-challenge',
@@ -184,6 +192,7 @@ describe('Profile screen monthly entry', () => {
     await waitFor(() => {
       expect(requestCode).toHaveBeenCalledWith('secret-pass-123');
       expect(screen.getByText(/d\*\*\*@perspectivar\.com/)).toBeTruthy();
+      expect(screen.getByRole('button', { name: '60秒后重新发送' }).props.accessibilityState.disabled).toBe(true);
     });
     await fireEvent.changeText(screen.getByLabelText('注销邮箱验证码'), '001234');
     await fireEvent.press(screen.getByRole('button', { name: '确认永久注销' }));

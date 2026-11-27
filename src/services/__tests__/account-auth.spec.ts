@@ -5,6 +5,7 @@ import { appConfig } from '../../config/app-config';
 import { clearAccountPrivateData } from '../legacy-account-data-cleanup';
 import {
   clearAccountSession,
+  changeAccountPassword,
   deleteAccount,
   getAccountAuthHeaders,
   getAccountUserId,
@@ -12,7 +13,10 @@ import {
   logoutAccount,
   registerAccount,
   requestAccountDeletionEmailCode,
+  requestPasswordResetEmailCode,
+  requestPasswordChangeEmailCode,
   requestRegistrationEmailCode,
+  resetPasswordByEmail,
   restoreAccountSession,
 } from '../account-auth';
 
@@ -95,6 +99,66 @@ describe('account auth client', () => {
       body: JSON.stringify({
         email: 'user@example.com',
         captcha: { challengeId: 'captcha-1', x: 221 },
+      }),
+    }));
+  });
+
+  test('requests password recovery without receiving or persisting a password', async () => {
+    fetchMock.mockResolvedValueOnce({
+      status: 201,
+      json: async () => ({
+        ok: true,
+        data: { challengeId: 'reset-1', expiresAt: new Date(Date.now() + 600_000).toISOString() },
+      }),
+    }).mockResolvedValueOnce({ status: 201, json: async () => ({ ok: true }) });
+    await requestPasswordResetEmailCode('user@example.com', 'captcha-1', 221);
+    await resetPasswordByEmail('user@example.com', 'reset-1', '123456');
+    expect(fetchMock).toHaveBeenNthCalledWith(1, expect.stringMatching(/\/auth\/password-reset\/email-code$/), expect.objectContaining({
+      body: JSON.stringify({ email: 'user@example.com', captcha: { challengeId: 'captcha-1', x: 221 } }),
+    }));
+    expect(fetchMock).toHaveBeenNthCalledWith(2, expect.stringMatching(/\/auth\/password-reset$/), expect.objectContaining({
+      body: JSON.stringify({ email: 'user@example.com', emailChallengeId: 'reset-1', emailCode: '123456' }),
+    }));
+    expect(SecureStore.setItemAsync).not.toHaveBeenCalled();
+  });
+
+  test('exposes the server cooldown duration for the countdown', async () => {
+    fetchMock.mockResolvedValueOnce({
+      status: 429,
+      json: async () => ({
+        ok: false, error: { code: 'email_code_cooldown', message: '请稍后再试。', retryAfterSeconds: 23 },
+      }),
+    });
+    await expect(requestPasswordResetEmailCode('user@example.com', 'captcha', 200)).rejects.toMatchObject({
+      code: 'email_code_cooldown', status: 429, retryAfterSeconds: 23,
+    });
+  });
+
+  test('uses the active account token to verify and change the password', async () => {
+    fetchMock.mockResolvedValueOnce({
+      status: 201, json: async () => ({
+        ok: true, data: {
+          accessToken, expiresAt: new Date(Date.now() + 60_000).toISOString(),
+          user: { id: 'user-1', username: 'travel_user' },
+        },
+      }),
+    }).mockResolvedValueOnce({
+      status: 201, json: async () => ({
+        ok: true, data: { challengeId: 'change-1', expiresAt: new Date(Date.now() + 60_000).toISOString(), maskedEmail: 'u***@example.com' },
+      }),
+    }).mockResolvedValueOnce({ status: 201, json: async () => ({ ok: true }) });
+    await loginAccount('travel_user', 'old-password', 'captcha', 200);
+    await requestPasswordChangeEmailCode('old-password');
+    await changeAccountPassword('old-password', 'new-password', 'new-password', 'change-1', '123456');
+    expect(fetchMock).toHaveBeenNthCalledWith(2, expect.stringMatching(/\/auth\/account\/password-change-code$/), expect.objectContaining({
+      headers: expect.objectContaining({ Authorization: `Bearer ${accessToken}` }),
+      body: JSON.stringify({ currentPassword: 'old-password' }),
+    }));
+    expect(fetchMock).toHaveBeenNthCalledWith(3, expect.stringMatching(/\/auth\/account\/password$/), expect.objectContaining({
+      headers: expect.objectContaining({ Authorization: `Bearer ${accessToken}` }),
+      body: JSON.stringify({
+        currentPassword: 'old-password', newPassword: 'new-password', confirmPassword: 'new-password',
+        emailChallengeId: 'change-1', emailCode: '123456',
       }),
     }));
   });

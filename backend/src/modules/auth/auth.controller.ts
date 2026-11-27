@@ -43,6 +43,18 @@ export class AuthController {
   }
 
   @PublicRoute()
+  @Post('password-reset/email-code')
+  requestPasswordResetEmailCode(@Body() body: unknown, @Req() request: AuthRequest) {
+    return this.auth.requestPasswordResetEmailCode(body, authClientAddress(request));
+  }
+
+  @PublicRoute()
+  @Post('password-reset')
+  resetPassword(@Body() body: unknown, @Req() request: AuthRequest) {
+    return this.auth.resetPassword(body, authClientAddress(request));
+  }
+
+  @PublicRoute()
   @Post('login')
   login(@Body() body: unknown, @Req() request: AuthRequest) {
     return this.auth.login(body, authClientAddress(request));
@@ -56,6 +68,27 @@ export class AuthController {
   @Post('logout')
   logout(@CurrentSessionId() sessionId: string) {
     return this.auth.logout(sessionId);
+  }
+
+  @Post('account/password-change-code')
+  requestPasswordChangeEmailCode(
+    @Body() body: unknown,
+    @CurrentUserId() userId: string,
+    @Req() request: AuthRequest,
+  ) {
+    const password = body && typeof body === 'object' && !Array.isArray(body)
+      ? (body as Record<string, unknown>).currentPassword : undefined;
+    return this.auth.requestPasswordChangeEmailCode(userId, password, authClientAddress(request));
+  }
+
+  @Post('account/password')
+  changePassword(
+    @Body() body: unknown,
+    @CurrentUserId() userId: string,
+    @CurrentSessionId() sessionId: string,
+    @Req() request: AuthRequest,
+  ) {
+    return this.auth.changePassword(userId, sessionId, body, authClientAddress(request));
   }
 
   @Post('account/deletion-code')
