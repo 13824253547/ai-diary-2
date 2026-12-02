@@ -436,7 +436,9 @@ model DiscoveryStory {
   likesEnabled      Boolean         @default(false)
   publishedAt       DateTime?
   withdrawnAt       DateTime?
+  moderationHiddenAt DateTime?
   likes             DiscoveryLike[]
+  reports           DiscoveryReport[]
   createdAt         DateTime        @default(now())
   updatedAt         DateTime        @updatedAt
 
@@ -464,6 +466,43 @@ model UserAccount {
   createdAt         DateTime        @default(now())
   updatedAt         DateTime        @updatedAt
   session           AccountSession?
+  discoveryBlocks   DiscoveryBlock[] @relation("DiscoveryBlockActor")
+  discoveryBlockedBy DiscoveryBlock[] @relation("DiscoveryBlockTarget")
+  discoveryReports  DiscoveryReport[]
+}
+
+model DiscoveryBlock {
+  id        String      @id @default(cuid())
+  actorId   String
+  targetId  String
+  displayName String
+  createdAt DateTime    @default(now())
+  actor     UserAccount @relation("DiscoveryBlockActor", fields: [actorId], references: [id], onDelete: Cascade)
+  target    UserAccount @relation("DiscoveryBlockTarget", fields: [targetId], references: [id], onDelete: Cascade)
+
+  @@unique([actorId, targetId])
+  @@index([targetId])
+}
+
+model DiscoveryReport {
+  id            String         @id @default(cuid())
+  reporterId    String
+  storyId       String
+  reason        String         @db.VarChar(24)
+  createdAt     DateTime       @default(now())
+  resolution    String?        @db.VarChar(16)
+  resolvedAt    DateTime?
+  resolvedBy    String?        @db.VarChar(80)
+  mailState     String         @default("pending") @db.VarChar(16)
+  mailAttempts  Int            @default(0)
+  nextMailAt    DateTime       @default(now())
+  reporter      UserAccount    @relation(fields: [reporterId], references: [id], onDelete: Cascade)
+  story         DiscoveryStory @relation(fields: [storyId], references: [id], onDelete: Cascade)
+
+  @@unique([reporterId, storyId])
+  @@index([storyId])
+  @@index([mailState, nextMailAt])
+  @@index([resolution, createdAt])
 }
 
 model AccountSession {

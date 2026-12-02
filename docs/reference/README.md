@@ -51,6 +51,6 @@ Each task and its matching test cases use separate, same-named files. Business d
 
 - Current Chinese-only copy: [app-store-materials-brief.md](app-store-materials-brief.md)
 - Word version: [app-store-materials-brief.docx](app-store-materials-brief.docx)
-- Historical Feishu copy (not synchronized with account-auth changes): [AI旅行日记 iOS 上架材料（简版）](https://iy5fmr8b2n.feishu.cn/docx/GHjWd53Smo02h5xjD02cTDRdnWe)
+- Current Feishu copy: [AI旅行日记 iOS 上架材料（简版）](https://iy5fmr8b2n.feishu.cn/docx/GHjWd53Smo02h5xjD02cTDRdnWe)
 
-Updated on 2026-11-10 for the local account-authentication and email-verification cutover draft. Registration uses a verified email; account deletion requires password and a one-time email code. Backend SMTP credentials are not configured here, isolated MySQL and physical-iPhone verification remain pending, and production still uses its historical installation-identity release. See [BAS-005](delivery/tasks/BAS-005.md), [the account contract](delivery/contracts/account-auth-v1.md), and the [development progress log](delivery/reports/development-progress.md). Do not use the detailed bilingual materials or old installation-identity notes as current release instructions.
+当前中文稿针对中国香港复审，涵盖账号流程、举报和单向屏蔽，以及审核通知六项。实际待审构建号、真机录屏和审核账号另行核对；密码不写入本目录或飞书。旧双语稿和安装身份说明仅作为历史参考。见 [账号契约](delivery/contracts/account-auth-v1.md) 和 [运营交接](../handoff/discovery-moderation.md)。

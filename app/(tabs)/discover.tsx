@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useRef, useState } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
-import { useRouter } from 'expo-router';
+import { useFocusEffect, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { Screen } from '../../src/components/layout/screen';
 import { EmptyResult, IconAction, SearchField, supportStyles as u } from '../../src/components/common/support-ui';
@@ -27,6 +27,7 @@ export default function DiscoverScreen() {
   const [error, setError] = useState(false);
   const [likingIds, setLikingIds] = useState<string[]>([]);
   const locationRequestId = useRef(0);
+  const focusedRequest = useRef<AbortController | null>(null);
 
   const requestCity = async () => {
     const requestId = locationRequestId.current + 1;
@@ -61,14 +62,16 @@ export default function DiscoverScreen() {
     }
   };
 
-  useEffect(() => {
+  useFocusEffect(useCallback(() => {
+    const controller = new AbortController();
+    focusedRequest.current = controller;
+    setItems([]);
+    setLikingIds([]);
     if (category === 'same-city' && !city) {
-      setItems([]);
       setError(false);
       setLoading(locating);
-      return;
+      return () => controller.abort();
     }
-    let active = true;
     setLoading(true);
     setError(false);
     void createBackendDiscoveryRepository().listStories({
@@ -77,31 +80,33 @@ export default function DiscoverScreen() {
       keyword: search.trim() || undefined,
       page: 1,
       pageSize: 20,
-    }).then(page => {
-      if (active) setItems(page.items);
+    }, { signal: controller.signal }).then(page => {
+      if (!controller.signal.aborted) setItems(page.items);
     }).catch(() => {
-      if (active) {
+      if (!controller.signal.aborted) {
         setItems([]);
         setError(true);
       }
     }).finally(() => {
-      if (active) setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     });
-    return () => { active = false; };
-  }, [category, city, locating, search]);
+    return () => controller.abort();
+  }, [category, city, locating, search]));
 
   const toggleLike = async (item: DiscoveryStoryContract) => {
-    if (!item.likesEnabled || likingIds.includes(item.id)) return;
+    const signal = focusedRequest.current?.signal;
+    if (!item.likesEnabled || likingIds.includes(item.id) || !signal || signal.aborted) return;
     setLikingIds(current => [...current, item.id]);
     try {
-      const result = await createBackendDiscoveryRepository().setLike(item.id, !item.liked);
+      const result = await createBackendDiscoveryRepository().setLike(item.id, !item.liked, { signal });
+      if (signal.aborted) return;
       setItems(current => current.map(story => story.id === item.id
         ? { ...story, liked: result.liked, likeCount: result.likeCount }
         : story));
     } catch {
-      setError(true);
+      if (!signal.aborted) setError(true);
     } finally {
-      setLikingIds(current => current.filter(id => id !== item.id));
+      if (!signal.aborted) setLikingIds(current => current.filter(id => id !== item.id));
     }
   };
 

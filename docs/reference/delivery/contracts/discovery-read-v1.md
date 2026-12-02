@@ -4,7 +4,7 @@ Status: DEV-63 first-party publish/read boundary. Non-private diary visibility n
 
 ## Identity
 
-Discovery list/detail/like endpoints require a non-empty `x-device-id`, resolved before query/body validation. The device ID scopes a user's like relation; story content itself is public. Public photo reads use a separate story-scoped route and do not accept a device identity header.
+Discovery list/detail/like/moderation and story photo endpoints require an authenticated account session. The verified account scopes likes, reports and author blocks; caller-supplied account IDs are not used. Discovery responses do not expose internal author accounts or email addresses.
 
 ## Published Story Read Model
 
@@ -13,6 +13,8 @@ A story is readable only when all of the following are true:
 - `publicationStatus = published`
 - `publishedAt` is set
 - `withdrawnAt` is null
+- `moderationHiddenAt` is null
+- The viewer has not blocked the author. This filter applies before pagination and counting, and also applies to story details, likes and story photo access.
 
 The read model contains an explicit display snapshot: `title`, `authorDisplayName`, `coverUri`, `date`, `location`, `cityKey`, `body`, and selected `publicContent` blocks/photos. It is bound to `sourceDiaryId + sourceDiaryVersion`. Private diaries, unpublished rows, withdrawn rows, stale source versions, and private source diaries are not returned.
 
@@ -36,7 +38,15 @@ Query:
 | `category` | Required; `latest` or `same-city` |
 | `city` | Required only for `same-city`; device-reverse-geocoded city label. Coordinates are never sent or stored. |
 
-The client defaults to `latest`; `recommended` is not shown or served. Both categories use date-descending, ID-descending stable ordering and include server like count plus the current device's like state. `same-city` normalizes the requested city and the published diary location, then requires an exact city-key match; unknown locations have an empty city key and are excluded. The current-city permission is requested only after the user opens the same-city tab.
+The client defaults to `latest`; `recommended` is not shown or served. Both categories use date-descending, ID-descending stable ordering and include server like count plus the current account's like state. `same-city` normalizes the requested city and the published diary location, then requires an exact city-key match; unknown locations have an empty city key and are excluded. The current-city permission is requested only after the user opens the same-city tab.
+
+## Moderation endpoints
+
+- `POST /api/discovery/stories/:storyId/report` accepts only a `reason` of `spam`, `inappropriate`, `harassment`, `privacy_rights`, or `other`. It returns `{ received: true }` after database persistence; delivery to the operations mailbox is asynchronous. One report per account/story, up to 10 new reports per account per hour. Reports alone do not hide stories.
+- `PUT /api/discovery/stories/:storyId/block-author` returns `{ blocked: true }` and applies to all stories by that author for the requesting account only. Up to 30 new blocks per account per hour. No notification or removal of historical likes.
+- `GET /api/discovery/blocks?page=1` returns `{ items: [{ id, displayName, createdAt }], hasMore }` with up to 20 newest-first entries. `DELETE /api/discovery/blocks/:blockId` returns `{ blocked: false }`; removing a missing or foreign relation is a no-op.
+- New operations reject self-targeting; unavailable stories return 404. Repeating an existing block on a still-published story or an eligible duplicate report does not consume additional quota. Rate limits return HTTP 429. `isOwnStory` identifies the viewer's own stories without disclosing author IDs.
+- Operations takedowns hide only the affected story from all discovery surfaces. Republishing does not clear an operations takedown. Deletion of a story removes its reports; account deletion clears that account's submitted reports and incoming/outgoing blocks.
 
 The HTTP wire values for `page` and `pageSize` must be decimal integer strings; exponent, hexadecimal, fractional, whitespace, and repeated parameter encodings return `invalid_input`. `keyword` must be a single string when present. The controller validates device identity before these query values and rejects malformed inputs before calling the read service.
 

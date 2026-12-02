@@ -23,6 +23,7 @@ describe('PhotoAssetService', () => {
     diaryPhotoCopy: Record<string, jest.Mock>;
     diary: Record<string, jest.Mock>;
     discoveryStory: Record<string, jest.Mock>;
+    discoveryBlock: Record<string, jest.Mock>;
   };
 
   beforeEach(async () => {
@@ -35,6 +36,9 @@ describe('PhotoAssetService', () => {
     discoveryRows = [];
     const matches = (row: Record<string, unknown>, where: Record<string, unknown>) =>
       Object.entries(where).every(([key, value]) => {
+        if (value && typeof value === 'object' && 'notIn' in value) {
+          return !(value as { notIn: unknown[] }).notIn.includes(row[key]);
+        }
         if (value && typeof value === 'object' && 'in' in value) {
           return ((value as { in: unknown[] }).in).includes(row[key]);
         }
@@ -112,11 +116,13 @@ describe('PhotoAssetService', () => {
       diaryPhotoCopy,
       diary,
       discoveryStory,
+      discoveryBlock: { findMany: jest.fn().mockResolvedValue([]) },
     };
     prisma = {
       $executeRaw: tx.$executeRaw,
       $queryRaw: tx.$queryRaw,
       $transaction: jest.fn(async (callback: (value: typeof tx) => unknown) => callback(tx)),
+      discoveryBlock: tx.discoveryBlock,
       materialPhotoQuota,
       materialPhoto,
       diaryPhotoCopy,
@@ -302,6 +308,7 @@ describe('PhotoAssetService', () => {
       publicationStatus: 'published',
       publishedAt: new Date(),
       withdrawnAt: null,
+      moderationHiddenAt: null,
       publicPhotoIds: ['photo-1'],
     });
     savedDiaryRows.push({
@@ -318,14 +325,21 @@ describe('PhotoAssetService', () => {
       mimeType: 'image/jpeg',
     });
 
-    await expect(service.readDiscoveryPhotoCopy('story-1', 'photo-1'))
+    await expect(service.readDiscoveryPhotoCopy('story-1', 'photo-1', 'viewer'))
       .resolves.toMatchObject({ buffer: bytes, mimeType: 'image/jpeg' });
-    await expect(service.readDiscoveryPhotoCopy('story-1', 'photo-2'))
+    await expect(service.readDiscoveryPhotoCopy('story-1', 'photo-2', 'viewer'))
       .rejects.toMatchObject<Partial<PhotoAssetError>>({ code: 'not_found' });
 
+    prisma.discoveryBlock.findMany.mockResolvedValueOnce([{ targetId: 'device-1' }]);
+    await expect(service.readDiscoveryPhotoCopy('story-1', 'photo-1', 'viewer'))
+      .rejects.toMatchObject({ code: 'not_found' });
+    discoveryRows[0].moderationHiddenAt = new Date();
+    await expect(service.readDiscoveryPhotoCopy('story-1', 'photo-1', 'viewer'))
+      .rejects.toMatchObject({ code: 'not_found' });
+    discoveryRows[0].moderationHiddenAt = null;
     discoveryRows[0].publicationStatus = 'withdrawn';
     discoveryRows[0].withdrawnAt = new Date();
-    await expect(service.readDiscoveryPhotoCopy('story-1', 'photo-1'))
+    await expect(service.readDiscoveryPhotoCopy('story-1', 'photo-1', 'viewer'))
       .rejects.toMatchObject<Partial<PhotoAssetError>>({ code: 'not_found' });
   });
 

@@ -251,7 +251,15 @@ elif [ "$1" = image ] && [ "$2" = inspect ] && [ -n "\${MOCK_RUNTIME_LAYERS:-}" 
 elif [ "$1" = compose ] && [[ "$*" == *" ps -q mysql"* ]]; then echo mysql-id
 elif [ "$1" = compose ] && [[ "$*" == *" ps -q backend"* ]]; then echo backend-id
 elif [ "$1" = compose ] && [[ "$*" == *"prisma migrate status"* ]] && [ "\${MOCK_PENDING:-0}" = 1 ]; then exit 1
-elif [ "$1" = exec ]; then printf '%s' "\${MOCK_TABLES:-}"
+elif [ "$1" = compose ] && [[ "$*" == *"fs.readdirSync(root"* ]]; then printf '%s\\n' "$MOCK_MANIFEST"
+elif [ "$1" = exec ]; then
+  case "$*" in
+    *"finished_at IS NULL"*) echo "\${MOCK_FAILED_MIGRATIONS:-0}" ;;
+    *"SELECT migration_name, checksum"*) printf '%s\\n' "$MOCK_HISTORY" ;;
+    *"information_schema.TABLES"*) echo "\${MOCK_SCHEMA_CONFLICT:-0}" ;;
+    *mysqldump*) printf 'CREATE TABLE \`_prisma_migrations\` (id varchar(36));\\n' ;;
+    *) printf '%s' "\${MOCK_TABLES:-}" ;;
+  esac
 fi
 `);
   fakeBin(bin, 'nginx', '#!/bin/bash\nexit 0\n');
@@ -263,6 +271,7 @@ fi
 exit 0
 `);
   fakeBin(bin, 'sleep', '#!/bin/bash\nexit 0\n');
+  if (process.platform === 'darwin') fakeBin(bin, 'sha256sum', '#!/bin/bash\nexec shasum -a 256 "$@"\n');
   fakeBin(bin, 'mv', `#!/bin/bash
 if [ "$1" = -Tf ]; then exec python3 -c 'import os,sys; os.replace(sys.argv[1],sys.argv[2])' "$2" "$3"; fi
 exec /bin/mv "$@"
@@ -272,8 +281,8 @@ exec /bin/mv "$@"
     .replace('root=/opt/orange-glow-account', `root=${JSON.stringify(accountRoot)}`)
     .replace('nginx_file=/etc/nginx/orange-glow.locations.conf', `nginx_file=${JSON.stringify(nginx)}`);
   const env = { ...process.env, PATH: `${bin}:${process.env.PATH}`, MOCK_LOG: log, MOCK_ROOT: accountRoot, MOCK_RELOAD_COUNT: reloadCount };
-  const execute = (action, release, archiveSha = '', nginxSha = '', envSha = '', extraEnv = {}) =>
-    spawnSync('bash', ['-s', '--', action, release, archiveSha, nginxSha, envSha], {
+  const execute = (action, release, archiveSha = '', nginxSha = '', envSha = '', extraEnv = {}, migrationSha = '') =>
+    spawnSync('bash', ['-s', '--', action, release, archiveSha, nginxSha, envSha, migrationSha], {
       input: script, env: { ...env, ...extraEnv }, encoding: 'utf8',
     });
   const setupRelease = (release, candidate) => {
@@ -380,4 +389,26 @@ exec /bin/mv "$@"
   assert.notEqual(linkedFingerprint.status, 0);
   assert.equal(fs.existsSync(path.join(sixthDir, 'images.tar')), false);
   assert.equal(execute('unlock', release6).status, 0);
+
+  fs.unlinkSync(photoPath);
+  fs.renameSync(`${photoPath}-original`, photoPath);
+  const sha = 'd'.repeat(64);
+  const history = `20261109000000_account_auth\t${'a'.repeat(64)}`;
+  const manifest = `${history}\n20261130000000_discovery_moderation\t${sha}`;
+  const moderationEnv = { MOCK_HISTORY: history, MOCK_MANIFEST: manifest };
+  const rejected = 'r20261119010209-1234abcd';
+  setupRelease(rejected, 'updated backend configuration\n');
+  const unexpected = execute('activate', rejected, hash(`image-${rejected}`), hash(previousRoute), hash(originalEnv),
+    { ...moderationEnv, MOCK_MANIFEST: `${manifest}\n20990101000000_extra\t${sha}` }, sha);
+  assert.notEqual(unexpected.status, 0);
+  assert.match(unexpected.stderr, /only pending migration/);
+  assert.equal(execute('unlock', rejected).status, 0);
+
+  const approved = 'r20261119010210-1234abcd';
+  setupRelease(approved, 'updated backend configuration\n');
+  const applied = execute('activate', approved, hash(`image-${approved}`), hash(previousRoute), hash(originalEnv), moderationEnv, sha);
+  assert.equal(applied.status, 0, applied.stderr);
+  assert.ok(fs.statSync(path.join(accountRoot, 'backups', approved, 'orange_account-before-discovery.sql.gz')).size > 0);
+  assert.match(fs.readFileSync(log, 'utf8'), new RegExp(`${approved}/release.env.*run --rm --no-deps migrate\\n`));
+  assert.equal(execute('unlock', approved).status, 0);
 });

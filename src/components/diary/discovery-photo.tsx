@@ -1,14 +1,13 @@
 import { useEffect, useState } from 'react';
 import {
-  Image,
   StyleSheet,
   Text,
   View,
-  type ImageSourcePropType,
   type ImageStyle,
   type StyleProp,
   type ViewStyle,
 } from 'react-native';
+import { Image, type ImageSource } from 'expo-image';
 import { createDiscoveryMediaSource } from '../../services/discovery-media';
 
 type Props = {
@@ -19,7 +18,7 @@ type Props = {
 };
 
 export function DiscoveryPhoto({ uri, accessibilityLabel, style, testID }: Props) {
-  const [source, setSource] = useState<ImageSourcePropType>();
+  const [source, setSource] = useState<ImageSource>();
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
@@ -65,7 +64,8 @@ export function DiscoveryPhoto({ uri, accessibilityLabel, style, testID }: Props
     <Image
       accessibilityLabel={accessibilityLabel}
       source={source}
-      resizeMode="cover"
+      contentFit="cover"
+      cachePolicy="none"
       style={style}
       testID={testID}
       onError={() => setFailed(true)}

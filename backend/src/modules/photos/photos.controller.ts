@@ -5,6 +5,7 @@ import {
   Controller,
   Delete,
   Get,
+  Header,
   Headers,
   InternalServerErrorException,
   NotFoundException,
@@ -128,16 +129,18 @@ export class PhotosController {
   }
 
   @Get('discovery/:storyId/photo-content')
+  @Header('Cache-Control', 'private, no-store')
   async readDiscoveryPhotoByQuery(
     @Param('storyId') storyId: unknown,
     @Query('photoId') photoId: unknown,
+    @CurrentUserId() viewerId: string,
   ) {
     if (typeof storyId !== 'string' || !storyId.trim()
       || typeof photoId !== 'string' || !photoId.trim() || photoId.length > 191) {
       throwPhotoAssetError(new PhotoAssetError('invalid_input', '公开故事照片查询参数无效。'));
     }
     try {
-      const file = await this.assets.readDiscoveryPhotoCopy(storyId, photoId);
+      const file = await this.assets.readDiscoveryPhotoCopy(storyId, photoId, viewerId);
       return new StreamableFile(file.buffer, { type: file.mimeType });
     } catch (error) {
       throwPhotoAssetError(error);

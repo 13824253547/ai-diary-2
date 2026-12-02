@@ -16,6 +16,6 @@ import { EmailVerificationMailer } from './email-verification-mailer';
     EmailVerificationMailer,
     { provide: APP_GUARD, useExisting: AccountAuthGuard },
   ],
-  exports: [AccountAuthService],
+  exports: [AccountAuthService, EmailVerificationMailer],
 })
 export class AuthModule {}

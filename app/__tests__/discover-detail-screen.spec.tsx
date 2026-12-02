@@ -1,17 +1,20 @@
 import React from 'react';
-import { cleanup, render, waitFor, within } from '@testing-library/react-native';
-import { StyleSheet } from 'react-native';
+import { act, cleanup, fireEvent, render, waitFor, within } from '@testing-library/react-native';
+import { Alert, StyleSheet } from 'react-native';
 import DiscoverDetail from '../discover/[id]';
 import type { DiscoveryStoryContract } from '../../src/contracts/discovery-contract';
 
-const mockRouter = { back: jest.fn(), replace: jest.fn() };
+const mockRouter = { back: jest.fn(), replace: jest.fn(), dismissTo: jest.fn() };
 const mockParams: { id?: string } = { id: 'story-1' };
 const mockGetStory = jest.fn();
 const mockSetLike = jest.fn();
+const mockReport = jest.fn();
+const mockBlockAuthor = jest.fn();
 
 jest.mock('expo-router', () => ({
   useRouter: () => mockRouter,
   useLocalSearchParams: () => mockParams,
+  useFocusEffect: (callback: () => (() => void) | undefined) => require('react').useEffect(callback, [callback]),
 }));
 
 jest.mock('@expo/vector-icons', () => {
@@ -23,6 +26,8 @@ jest.mock('../../src/store/adapters/backend-discovery-adapter', () => ({
   createBackendDiscoveryRepository: () => ({
     getStory: mockGetStory,
     setLike: mockSetLike,
+    report: mockReport,
+    blockAuthor: mockBlockAuthor,
   }),
 }));
 
@@ -41,10 +46,10 @@ jest.mock('../../src/components/layout/screen', () => ({
 }));
 
 jest.mock('../../src/components/layout/top-bar', () => ({
-  TopBar: ({ title }: { title: string }) => {
+  TopBar: ({ title, trailing }: { title: string; trailing?: React.ReactNode }) => {
     const { createElement } = require('react');
-    const { Text } = require('react-native');
-    return createElement(Text, null, title);
+    const { Text, View } = require('react-native');
+    return createElement(View, null, createElement(Text, null, title), trailing);
   },
 }));
 
@@ -57,10 +62,10 @@ jest.mock('../../src/components/common/support-ui', () => ({
 }));
 
 jest.mock('../../src/components/common/button', () => ({
-  Button: ({ label }: { label: string }) => {
+  Button: ({ label, onPress, disabled }: { label: string; onPress: () => void; disabled?: boolean }) => {
     const { createElement } = require('react');
-    const { Text } = require('react-native');
-    return createElement(Text, null, label);
+    const { Text, Pressable } = require('react-native');
+    return createElement(Pressable, { accessibilityRole: 'button', disabled, onPress }, createElement(Text, null, label));
   },
 }));
 
@@ -121,8 +126,8 @@ describe('Discovery story detail layout', () => {
     expect(within(screen.getByTestId('discovery-paper-story-1')).queryByText(/日记作者/)).toBeNull();
     expect(screen.queryByText(story.date)).toBeNull();
     await waitFor(() => {
-      expect(screen.getByLabelText('故事封面').props.source.uri).toBe(story.coverUri);
-      expect(screen.getByLabelText('路口的灯光').props.source.uri).toBe(story.blocks[0]?.photos[0]?.uri);
+      expect(screen.getByLabelText('故事封面').props.source[0].uri).toBe(story.coverUri);
+      expect(screen.getByLabelText('路口的灯光').props.source[0].uri).toBe(story.blocks[0]?.photos[0]?.uri);
     });
     expect(screen.getByText('雨后的霓虹映在湿润的路面上。')).toBeTruthy();
     expect(screen.getByText('灯火渐远，心也慢慢安静下来。')).toBeTruthy();
@@ -141,6 +146,31 @@ describe('Discovery story detail layout', () => {
       backgroundColor: '#FFF9ED',
       padding: 16,
     });
+  });
+
+  test('reports a selected reason and only leaves the story after confirming a block', async () => {
+    mockGetStory.mockResolvedValue({ ...story, isOwnStory: false });
+    mockReport.mockResolvedValue({ received: true });
+    mockBlockAuthor.mockResolvedValue({ blocked: true });
+    const alert = jest.spyOn(Alert, 'alert').mockImplementation(() => undefined);
+    try {
+      const screen = await render(<DiscoverDetail />);
+      await fireEvent.press(await screen.findByLabelText('更多操作'));
+      await fireEvent.press(screen.getByText('举报这篇日记'));
+      await fireEvent.press(screen.getByText('垃圾广告'));
+      await fireEvent.press(screen.getByText('提交举报'));
+      await waitFor(() => expect(alert).toHaveBeenCalledWith('已收到举报', expect.any(String)));
+      expect(mockReport).toHaveBeenCalledWith('story-1', 'spam', { signal: expect.any(AbortSignal) });
+
+      await fireEvent.press(screen.getByLabelText('更多操作'));
+      await fireEvent.press(screen.getByText('屏蔽此作者'));
+      expect(mockBlockAuthor).not.toHaveBeenCalled();
+      await act(async () => { alert.mock.calls.at(-1)?.[2]?.find(button => button.text === '屏蔽')?.onPress?.(); });
+      await waitFor(() => expect(mockRouter.dismissTo).toHaveBeenCalledWith('/(tabs)/discover'));
+      expect(mockBlockAuthor).toHaveBeenCalledWith('story-1', { signal: expect.any(AbortSignal) });
+    } finally {
+      alert.mockRestore();
+    }
   });
 
   test('uses the same first-photo rule as a saved diary', async () => {
@@ -188,13 +218,13 @@ describe('Discovery story detail layout', () => {
 
     const screen = await render(<DiscoverDetail />);
     await waitFor(() => {
-      expect(screen.getByLabelText('故事封面').props.source).toMatchObject({
+      expect(screen.getByLabelText('故事封面').props.source[0]).toMatchObject({
         uri: expect.stringContaining('/photos/discovery/story-1/photo-content?photoId=photo-1'),
         headers: expect.objectContaining({
           Authorization: 'Bearer discovery-test-token',
         }),
       });
-      expect(screen.getByLabelText('路口的灯光').props.source).toMatchObject({
+      expect(screen.getByLabelText('路口的灯光').props.source[0]).toMatchObject({
         uri: expect.stringContaining('/photos/discovery/story-1/photo-content?photoId=photo-2'),
         headers: expect.objectContaining({
           Authorization: 'Bearer discovery-test-token',

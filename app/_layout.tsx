@@ -45,6 +45,7 @@ function AuthenticatedStack() {
 
   return (
     <Stack
+      key={session?.user.id ?? 'signed-out'}
       screenOptions={{
         headerShown: false,
         contentStyle: { backgroundColor: colors.background },

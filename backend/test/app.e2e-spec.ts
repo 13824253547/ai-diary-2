@@ -14,6 +14,8 @@ import { ArkGrowthInsightProvider, GrowthInsightProviderError } from '../src/mod
 import { GrowthInsightsService } from '../src/modules/growth/growth-insights.service';
 import { signAccountToken } from '../src/modules/auth/account-token';
 import { EmailVerificationMailer } from '../src/modules/auth/email-verification-mailer';
+import { DiscoveryReportMailer } from '../src/modules/discovery/discovery-report-mailer';
+import { moderateDiscovery } from '../src/scripts/discovery-moderation';
 
 describe('Backend foundation (e2e)', () => {
   let app: INestApplication;
@@ -21,6 +23,7 @@ describe('Backend foundation (e2e)', () => {
   let prisma: PrismaService;
   const accountA = 'user-e2e-a';
   const accountB = 'user-e2e-b';
+  const accountC = 'user-e2e-c';
   const originalEnv = { ...process.env };
   const originalFetch = global.fetch;
   const originalAuthSecret = process.env.ACCOUNT_AUTH_JWT_SECRET;
@@ -28,9 +31,10 @@ describe('Backend foundation (e2e)', () => {
   const sentEmailCodes: Array<{ email: string; code: string; purpose: string }> = [];
   const sentResetPasswords: Array<{ email: string; username: string; password: string }> = [];
   let failResetDelivery = false;
+  const sendModerationNotice = jest.fn(async (_recipient: string, _reportId: string) => {});
 
   function sessionIdFor(userId: string) {
-    return userId === accountA ? 'session-e2e-a' : 'session-e2e-b';
+    return userId === accountA ? 'session-e2e-a' : userId === accountB ? 'session-e2e-b' : 'session-e2e-c';
   }
 
   function accountAuthorization(userId: string) {
@@ -109,6 +113,7 @@ describe('Backend foundation (e2e)', () => {
 
   beforeAll(async () => {
     process.env.ACCOUNT_AUTH_JWT_SECRET = testAuthSecret;
+    delete process.env.MODERATION_NOTIFY_EMAIL;
     const emailMailer = {
       sendCode: jest.fn(async (email: string, code: string, purpose: string) => {
         sentEmailCodes.push({ email, code, purpose });
@@ -117,6 +122,7 @@ describe('Backend foundation (e2e)', () => {
         if (failResetDelivery) throw new Error('test delivery failure');
         sentResetPasswords.push({ email, username, password });
       }),
+      sendModerationNotice,
     };
     const moduleRef = await Test.createTestingModule({
       imports: [AppModule],
@@ -126,7 +132,7 @@ describe('Backend foundation (e2e)', () => {
     configureApiBodyParser(app);
     store = moduleRef.get(MemoryStoreService);
     prisma = moduleRef.get(PrismaService);
-    for (const [id, username] of [[accountA, 'e2e_user_a'], [accountB, 'e2e_user_b']] as const) {
+    for (const [id, username] of [[accountA, 'e2e_user_a'], [accountB, 'e2e_user_b'], [accountC, 'e2e_user_c']] as const) {
       await prisma.userAccount.upsert({
         where: { id },
         create: {
@@ -388,6 +394,26 @@ describe('Backend foundation (e2e)', () => {
       .send({ username, password, captcha: deletionCaptcha })
       .expect(201);
     const deletionToken = deletionLogin.body.data.accessToken as string;
+    const ownStory = await prisma.discoveryStory.create({
+      data: {
+        ownerUserId: userId, publicationStatus: 'published', publishedAt: new Date(), title: 'Own story',
+        authorDisplayName: 'Author', coverUri: '', location: '', body: 'Public text', date: new Date(),
+      },
+    });
+    const otherStory = await prisma.discoveryStory.create({
+      data: {
+        ownerUserId: accountB, publicationStatus: 'published', publishedAt: new Date(), title: 'Other story',
+        authorDisplayName: 'Author B', coverUri: '', location: '', body: 'Other public text', date: new Date(),
+      },
+    });
+    await prisma.discoveryBlock.createMany({ data: [
+      { actorId: userId, targetId: accountB, displayName: 'Author B' },
+      { actorId: accountA, targetId: userId, displayName: 'Author' },
+    ] });
+    await prisma.discoveryReport.createMany({ data: [
+      { reporterId: userId, storyId: otherStory.id, reason: 'other' },
+      { reporterId: accountB, storyId: ownStory.id, reason: 'spam' },
+    ] });
     const diaryId = `auth-diary-${randomUUID()}`;
     const otherDiaryId = `other-diary-${randomUUID()}`;
     await prisma.diary.createMany({
@@ -419,6 +445,9 @@ describe('Backend foundation (e2e)', () => {
       .expect(200);
 
     expect(await prisma.userAccount.findUnique({ where: { id: userId } })).toBeNull();
+    expect(await prisma.discoveryBlock.count({ where: { OR: [{ actorId: userId }, { targetId: userId }] } })).toBe(0);
+    expect(await prisma.discoveryReport.count({ where: { OR: [{ reporterId: userId }, { storyId: ownStory.id }] } })).toBe(0);
+    expect(await prisma.discoveryStory.findUnique({ where: { id: otherStory.id } })).not.toBeNull();
     expect(await prisma.accountDeletionJob.findUnique({ where: { ownerUserId: userId } })).toBeNull();
     expect(await prisma.diary.findUnique({ where: { id: diaryId } })).toBeNull();
     expect(await prisma.chatConversation.findUnique({ where: { id: conversationId } })).toBeNull();
@@ -2423,6 +2452,103 @@ describe('Backend foundation (e2e)', () => {
       .expect(({ body }) => expect(body.data.items).toEqual([]));
     expect(await prisma.discoveryStory.findUnique({ where: { sourceDiaryId: diaryId } }))
       .toMatchObject({ publicationStatus: 'withdrawn', body: '', cityKey: '' });
+  });
+
+  it('moderates discovery with durable reports, notification retry and one-way account blocks', async () => {
+    const server = app.getHttpServer();
+    const actor = accountAuthorization(accountB);
+    const author = accountAuthorization(accountA);
+    const storyData = {
+      ownerUserId: accountA, publicationStatus: 'published', publishedAt: new Date(),
+      date: new Date(), title: 'Moderation fixture', authorDisplayName: 'Public author', coverUri: '',
+      location: '香港', cityKey: '香港', body: 'Public text', likesEnabled: true,
+    };
+    const diary = await prisma.diary.create({
+      data: {
+        ownerUserId: accountA, draftId: randomUUID(), title: storyData.title, summary: '', date: new Date(),
+        privacy: 'public-comments', photoIds: [], publicBlockIds: ['block-1'], version: 1,
+        contentSnapshot: {
+          type: 'travel', subtitle: '', helperMessage: '', characterId: 'character-blue', companionName: '',
+          coverPhotoId: '', posterPhotoIds: [], blocks: [{ id: 'block-1', type: 'text', content: 'Public text' }], people: [],
+        },
+      },
+    });
+    const story = await prisma.discoveryStory.create({ data: { ...storyData, sourceDiaryId: diary.id, sourceDiaryVersion: 1 } });
+    const second = await prisma.discoveryStory.create({ data: storyData });
+    const actorStory = await prisma.discoveryStory.create({ data: { ...storyData, ownerUserId: accountB } });
+    const base = `/api/discovery/stories/${story.id}`;
+    await request(server).post(`${base}/report`).send({ reason: 'spam' }).expect(401);
+    await request(server).post(`${base}/report`).set('Authorization', actor).send({ reason: 'invalid' }).expect(400);
+    await request(server).post(`${base}/report`).set('Authorization', author).send({ reason: 'spam' }).expect(400);
+    await request(server).put(`${base}/block-author`).set('Authorization', author).expect(400);
+    for (const reason of ['spam', 'other']) {
+      await request(server).post(`${base}/report`).set('Authorization', actor).send({ reason }).expect(201);
+    }
+    const report = await prisma.discoveryReport.findUniqueOrThrow({
+      where: { reporterId_storyId: { reporterId: accountB, storyId: story.id } },
+    });
+    expect(report.reason).toBe('spam');
+    expect(await prisma.authRateLimit.findUnique({ where: { id: `discovery:report:${accountB}` } }))
+      .toMatchObject({ count: 1 });
+    await prisma.authRateLimit.update({
+      where: { id: `discovery:report:${accountB}` }, data: { count: 10 },
+    });
+    await request(server).post(`/api/discovery/stories/${second.id}/report`)
+      .set('Authorization', actor).send({ reason: 'other' }).expect(429);
+    await request(server).post(`${base}/report`).set('Authorization', actor).send({ reason: 'spam' }).expect(201);
+    const mailer = app.get(DiscoveryReportMailer);
+    sendModerationNotice.mockRejectedValueOnce(new Error('mock SMTP failure'));
+    await mailer.deliver('moderation@example.test');
+    expect(await prisma.discoveryReport.findUnique({ where: { id: report.id } })).toMatchObject({
+      mailState: 'pending', mailAttempts: 1, nextMailAt: expect.any(Date),
+    });
+    await prisma.discoveryReport.update({ where: { id: report.id }, data: { nextMailAt: new Date(0) } });
+    await mailer.deliver('moderation@example.test');
+    expect(sendModerationNotice).toHaveBeenLastCalledWith('moderation@example.test', report.id);
+    expect(await prisma.discoveryReport.findUnique({ where: { id: report.id } }))
+      .toMatchObject({ mailState: 'sent', mailAttempts: 2 });
+    for (const id of [story.id, second.id]) {
+      await request(server).put(`/api/discovery/stories/${id}/block-author`).set('Authorization', actor).expect(200);
+    }
+    expect(await prisma.authRateLimit.findUnique({ where: { id: `discovery:block:${accountB}` } }))
+      .toMatchObject({ count: 1 });
+    const blocks = await request(server).get('/api/discovery/blocks').set('Authorization', actor).expect(200);
+    const blockId: string = blocks.body.data.items[0].id;
+    expect(blocks.body.data.items).toEqual([{ id: blockId, displayName: 'Public author', createdAt: expect.any(String) }]);
+    await request(server).delete(`/api/discovery/blocks/${blockId}`).set('Authorization', author).expect(200);
+    for (const query of [{ category: 'latest' }, { category: 'same-city', city: '香港', keyword: 'fixture' }]) {
+      await request(server).get('/api/discovery/stories').query(query).set('Authorization', actor).expect(200)
+        .expect(({ body }) => {
+          expect(body.data.total).toBe(1);
+          expect(body.data.items.map((row: { id: string }) => row.id)).toEqual([actorStory.id]);
+        });
+    }
+    await request(server).get(base).set('Authorization', actor).expect(404);
+    await request(server).put(`${base}/like`).set('Authorization', actor).send({ liked: true }).expect(404);
+    await request(server).get(`/api/discovery/stories/${actorStory.id}`).set('Authorization', author).expect(200);
+    await request(server).get(base).set('Authorization', author).expect(200);
+    await request(server).get(base).set('Authorization', accountAuthorization(accountC)).expect(200);
+    await request(server).delete(`/api/discovery/blocks/${blockId}`).set('Authorization', actor).expect(200);
+    await request(server).get(base).set('Authorization', actor).expect(200);
+    const dismissed = await prisma.discoveryReport.create({
+      data: { reporterId: accountB, storyId: second.id, reason: 'other' },
+    });
+    expect(await moderateDiscovery(prisma, 'dismiss', dismissed.id, 'test-operator'))
+      .toMatchObject({ resolution: 'dismissed', resolvedBy: 'test-operator' });
+    await request(server).get(`/api/discovery/stories/${second.id}`).set('Authorization', actor).expect(200);
+    expect(await moderateDiscovery(prisma, 'show', report.id)).toMatchObject({ publicStory: { title: story.title } });
+    await moderateDiscovery(prisma, 'hide', report.id, 'test-operator');
+    expect(await moderateDiscovery(prisma, 'show', report.id)).toMatchObject({ resolution: 'hidden', publicStory: null });
+    await request(server).get(base).set('Authorization', actor).expect(404);
+    await request(server).get(base).set('Authorization', author).expect(404);
+    for (const privacy of ['private', 'public-comments']) {
+      await request(server).post('/api/sharing/project').set('Authorization', author)
+        .send({ diaryId: diary.id, privacy, ...(privacy === 'private' ? {} : { publicBlockIds: ['block-1'] }) })
+        .expect(201);
+    }
+    await request(server).get(base).set('Authorization', actor).expect(404);
+    await request(server).delete(`/api/diaries/${diary.id}`).set('Authorization', author).expect(200);
+    expect(await prisma.discoveryReport.findUnique({ where: { id: report.id } })).toBeNull();
   });
 
   it('blocks anonymous discovery publication when selected photos cannot be masked', async () => {

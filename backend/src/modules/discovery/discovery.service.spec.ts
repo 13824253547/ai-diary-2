@@ -35,6 +35,7 @@ function createService() {
     },
   };
   const prisma = {
+    discoveryBlock: { findMany: jest.fn().mockResolvedValue([]) },
     discoveryStory: {
       findMany: jest.fn().mockResolvedValue([publishedStory]),
       findFirst: jest.fn().mockResolvedValue(null),
@@ -82,6 +83,7 @@ describe('DiscoveryService', () => {
         publicationStatus: 'published',
         publishedAt: { not: null },
         withdrawnAt: null,
+        moderationHiddenAt: null,
         OR: [
           { title: { contains: '旧城' } },
           { location: { contains: '旧城' } },
@@ -248,8 +250,8 @@ describe('DiscoveryService', () => {
 
     const result = await service.setLike('story-1', 'device-1', true);
 
-    expect(transaction.$queryRaw).toHaveBeenCalledTimes(1);
-    expect(transaction.$queryRaw.mock.invocationCallOrder[0])
+    expect(transaction.$queryRaw).toHaveBeenCalledTimes(2);
+    expect(transaction.$queryRaw.mock.invocationCallOrder[1])
       .toBeLessThan(transaction.discoveryLike.upsert.mock.invocationCallOrder[0]);
     expect(transaction.discoveryLike.upsert).toHaveBeenCalledWith({
       where: { storyId_ownerUserId: { storyId: 'story-1', ownerUserId: 'device-1' } },
@@ -283,7 +285,7 @@ describe('DiscoveryService', () => {
 
   test('returns not found when the story is no longer published before acquiring the write lock', async () => {
     const { service, transaction } = createService();
-    transaction.$queryRaw.mockResolvedValue([]);
+    transaction.$queryRaw.mockResolvedValueOnce([{ id: 'device-1' }]).mockResolvedValueOnce([]);
 
     await expect(service.setLike('story-1', 'device-1', true))
       .rejects.toMatchObject({ code: 'not_found' });

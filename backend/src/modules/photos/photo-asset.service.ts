@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../../common/prisma.service';
 import { labelGeneratedImage } from '../../common/ai-image-label';
+import { visibleDiscoveryStories } from '../../common/discovery-visibility';
 
 export const MAX_MATERIAL_PHOTOS_PER_UPLOAD = 12;
 export const MAX_MATERIAL_LIBRARY_PHOTOS = 100;
@@ -564,13 +565,11 @@ export class PhotoAssetService {
     return this.readFile(row.filePath, row.mimeType);
   }
 
-  async readDiscoveryPhotoCopy(storyId: string, photoId: string) {
+  async readDiscoveryPhotoCopy(storyId: string, photoId: string, viewerId: string) {
     const story = await this.prisma.discoveryStory.findFirst({
       where: {
         id: storyId,
-        publicationStatus: 'published',
-        publishedAt: { not: null },
-        withdrawnAt: null,
+        ...await visibleDiscoveryStories(this.prisma, viewerId),
       },
       select: {
         ownerUserId: true,

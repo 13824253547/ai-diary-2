@@ -7,6 +7,7 @@
     "start:dev": "NODE_ENV=development DATABASE_URL=\"mysql://root:root@127.0.0.1:33306/ai_diary\" REDIS_URL=\"redis://127.0.0.1:36379\" node ../tools/run-dev-process.js backend ./node_modules/.bin/ts-node src/main.ts",
     "start:watch": "NODE_ENV=development DATABASE_URL=\"mysql://root:root@127.0.0.1:33306/ai_diary\" REDIS_URL=\"redis://127.0.0.1:36379\" node ../tools/run-dev-process.js backend node --watch --watch-preserve-output --require ts-node/register src/main.ts",
     "build": "tsc -p tsconfig.json",
+    "discovery:moderation": "sh -c 'if [ -f dist/src/scripts/discovery-moderation.js ]; then exec node dist/src/scripts/discovery-moderation.js \"$@\"; else exec node dist/scripts/discovery-moderation.js \"$@\"; fi' discovery-moderation",
     "prisma:generate": "DATABASE_URL=\"mysql://root:root@127.0.0.1:33306/ai_diary\" prisma generate",
     "db:push": "DATABASE_URL=\"mysql://root:root@127.0.0.1:33306/ai_diary\" prisma db push --skip-generate",
     "migrate:deploy": "prisma migrate deploy",

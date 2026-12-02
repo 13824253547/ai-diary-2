@@ -1,5 +1,5 @@
 import { CurrentUserId } from "../auth/auth-request";
-import { BadRequestException, Body, ConflictException, Controller, Get, Headers, NotFoundException, Param, Put, Query } from '@nestjs/common';
+import { BadRequestException, Body, ConflictException, Controller, Delete, Get, HttpException, NotFoundException, Param, Post, Put, Query } from '@nestjs/common';
 import { DISCOVERY_PAGE_SIZES, DiscoveryService, DiscoveryStoryError } from './discovery.service';
 
 type SetLikeBody = {
@@ -138,6 +138,9 @@ export class DiscoveryController {
   }
 
   private handleError(error: unknown): never {
+    if (error instanceof DiscoveryStoryError && error.code === 'rate_limit_exceeded') {
+      throw new HttpException({ ok: false, error: { code: error.code, message: error.message, retryable: true } }, 429);
+    }
     if (error instanceof DiscoveryStoryError && error.code === 'not_found') {
       throw new NotFoundException({
         ok: false,
@@ -157,5 +160,43 @@ export class DiscoveryController {
       });
     }
     throw error;
+  }
+
+  @Post('stories/:storyId/report')
+  async report(@Param('storyId') id: string, @CurrentUserId() actor: string, @Body() body: { reason?: unknown }) {
+    return this.moderate(() => this.service.report(this.validateId(id), actor, body?.reason));
+  }
+
+  @Put('stories/:storyId/block-author')
+  async blockAuthor(@Param('storyId') id: string, @CurrentUserId() actor: string) {
+    return this.moderate(() => this.service.blockAuthor(this.validateId(id), actor));
+  }
+
+  @Get('blocks')
+  async listBlocks(@CurrentUserId() actor: string, @Query('page') page: unknown) {
+    return this.moderate(async () => {
+      if (page !== undefined && (!isDecimalIntegerParam(page) || Number(page) < 1 || Number(page) > 1_000_000)) {
+        throw new DiscoveryStoryError('invalid_input', '页码无效。');
+      }
+      return this.service.listBlocks(actor, Number(page ?? 1));
+    });
+  }
+
+  @Delete('blocks/:blockId')
+  async unblock(@Param('blockId') id: string, @CurrentUserId() actor: string) {
+    return this.moderate(() => this.service.unblock(this.validateId(id), actor));
+  }
+
+  private validateId(id: string) {
+    if (!id?.trim() || id.length > 191) throw new DiscoveryStoryError('invalid_input', '标识无效。');
+    return id;
+  }
+
+  private async moderate<T>(operation: () => Promise<T>) {
+    try {
+      return { ok: true, data: await operation() };
+    } catch (error) {
+      this.handleError(error);
+    }
   }
 }

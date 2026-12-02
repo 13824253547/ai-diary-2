@@ -9,6 +9,7 @@ release="${2:-}"
 archive_sha="${3:-}"
 nginx_sha="${4:-}"
 backend_env_sha="${5:-}"
+migration_sha="${6:-}"
 
 if [[ ! "$release" =~ ^r[0-9]{14}-[a-f0-9]{8}$ ]]; then
   echo "Invalid release identifier." >&2
@@ -88,6 +89,7 @@ print(hashlib.sha256(data).hexdigest())
   activate)
     [[ "$archive_sha" =~ ^[a-f0-9]{64}$ && "$nginx_sha" =~ ^[a-f0-9]{64}$ ]]
     [[ "$backend_env_sha" = new || "$backend_env_sha" =~ ^[a-f0-9]{64}$ ]]
+    [[ -z "$migration_sha" || "$migration_sha" =~ ^[a-f0-9]{64}$ ]]
     test -d "$root/.deploy.lock"
     test -f "$release_dir/images.tar"
     test -f "$release_dir/compose.account.yml"
@@ -213,6 +215,39 @@ print(hashlib.sha256(data).hexdigest())
       "${compose[@]}" run --rm --no-deps migrate
       : > "$root/shared/initialized"
       rm "$root/shared/migration.inprogress"
+    elif [ -n "$migration_sha" ]; then
+      discovery_migration=20261130000000_discovery_moderation
+      manifest="$("${compose[@]}" run --rm --no-deps -T --entrypoint node migrate -e '
+        const fs = require("node:fs");
+        const crypto = require("node:crypto");
+        const root = "prisma/migrations";
+        for (const item of fs.readdirSync(root, { withFileTypes: true }).filter(item => item.isDirectory()).sort((a, b) => a.name.localeCompare(b.name))) {
+          const sha = crypto.createHash("sha256").update(fs.readFileSync(`${root}/${item.name}/migration.sql`)).digest("hex");
+          console.log(`${item.name}\t${sha}`);
+        }
+      ')"
+      expected_line="$(printf '%s\t%s' "$discovery_migration" "$migration_sha")"
+      grep -Fxq "$expected_line" <<< "$manifest" || { echo "Discovery migration checksum not found in image." >&2; exit 1; }
+      database_sql() {
+        docker exec "$mysql_id" sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql -u "$MYSQL_USER" -N "$MYSQL_DATABASE" -e "$1"' sh "$1"
+      }
+      failures="$(database_sql 'SELECT COUNT(*) FROM _prisma_migrations WHERE finished_at IS NULL OR rolled_back_at IS NOT NULL')"
+      [[ "$failures" = 0 ]] || { echo "Unexpected failed or rolled-back migration." >&2; exit 1; }
+      history="$(database_sql 'SELECT migration_name, checksum FROM _prisma_migrations ORDER BY migration_name')"
+      expected_history="$(grep -Fxv "$expected_line" <<< "$manifest")"
+      [[ "$history" = "$expected_history" ]] || { echo "Discovery must be the only pending migration; history or checksum differs." >&2; exit 1; }
+      conflicts="$(database_sql "SELECT (SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('DiscoveryBlock','DiscoveryReport')) + (SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME='DiscoveryStory' AND COLUMN_NAME='moderationHiddenAt')")"
+      [[ "$conflicts" = 0 ]] || { echo "Discovery moderation schema already exists; inspect manually." >&2; exit 1; }
+      backup="$root/backups/$release/orange_account-before-discovery.sql.gz"
+      docker exec "$mysql_id" sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysqldump -u "$MYSQL_USER" --single-transaction --quick --no-tablespaces --set-gtid-purged=OFF "$MYSQL_DATABASE"' | gzip > "$backup"
+      chmod 600 "$backup"
+      test -s "$backup"
+      gzip -t "$backup"
+      gzip -dc "$backup" | grep -F 'CREATE TABLE `_prisma_migrations`' > /dev/null
+      sha256sum "$backup" > "$backup.sha256"
+      sha256sum -c "$backup.sha256"
+      "${compose[@]}" run --rm --no-deps migrate
+      "${compose[@]}" run --rm --no-deps migrate ./node_modules/.bin/prisma migrate status
     else
       "${compose[@]}" run --rm --no-deps migrate ./node_modules/.bin/prisma migrate status
     fi

@@ -33,6 +33,7 @@ export type DiscoveryStoryContract = {
   likesEnabled: boolean;
   likeCount: number;
   liked: boolean;
+  isOwnStory?: boolean;
   blocks: DiscoveryStoryBlock[];
 };
 
@@ -47,6 +48,19 @@ export type DiscoveryLikeState = {
   storyId: string;
   liked: boolean;
   likeCount: number;
+};
+
+export const DISCOVERY_REPORT_REASONS = {
+  spam: '垃圾广告',
+  inappropriate: '不当内容',
+  harassment: '骚扰或攻击',
+  privacy_rights: '侵犯隐私或版权',
+  other: '其他',
+} as const;
+export type DiscoveryReportReason = keyof typeof DISCOVERY_REPORT_REASONS;
+export type DiscoveryBlocksPage = {
+  items: Array<{ id: string; displayName: string; createdAt: string }>;
+  hasMore: boolean;
 };
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -75,6 +89,7 @@ export function isDiscoveryStoryContract(value: unknown): value is DiscoveryStor
     && Number.isSafeInteger(value.likeCount)
     && (value.likeCount as number) >= 0
     && typeof value.liked === 'boolean'
+    && (value.isOwnStory === undefined || typeof value.isOwnStory === 'boolean')
     && Array.isArray(value.blocks)
     && value.blocks.every(block =>
       isRecord(block)
@@ -88,6 +103,14 @@ export function isDiscoveryStoryContract(value: unknown): value is DiscoveryStor
         && isNonEmptyString(photo.photoId)
         && typeof photo.caption === 'string'
         && isNonEmptyString(photo.uri)));
+}
+
+export function isDiscoveryBlocksPage(value: unknown): value is DiscoveryBlocksPage {
+  return isRecord(value) && typeof value.hasMore === 'boolean'
+    && Array.isArray(value.items) && value.items.length <= 20
+    && value.items.every(row => isRecord(row) && isNonEmptyString(row.id)
+      && typeof row.displayName === 'string' && typeof row.createdAt === 'string'
+      && Number.isFinite(Date.parse(row.createdAt)));
 }
 
 export function isDiscoveryStoriesPage(value: unknown): value is DiscoveryStoriesPage {

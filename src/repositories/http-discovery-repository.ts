@@ -1,6 +1,8 @@
 import {
   DISCOVERY_CONTRACT_VERSION,
   DISCOVERY_PAGE_SIZES,
+  isDiscoveryBlocksPage,
+  type DiscoveryReportReason,
   isDiscoveryLikeState,
   isDiscoveryStoriesPage,
   isDiscoveryStoryContract,
@@ -30,6 +32,7 @@ const ERROR_CODES = new Set([
   'not_found',
   'invalid_input',
   'interaction_not_available',
+  'rate_limit_exceeded',
   'provider_failed',
 ]);
 
@@ -108,6 +111,30 @@ export class HttpDiscoveryRepository implements DiscoveryRepository {
         isDiscoveryLikeState(value) && value.storyId === storyId,
       options,
     );
+  }
+
+  report(storyId: string, reason: DiscoveryReportReason, options?: ApiRequestOptions) {
+    return this.requestData(`/discovery/stories/${encodeURIComponent(storyId)}/report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ reason }),
+    }, (data): data is { received: true } => isRecord(data) && data.received === true, options);
+  }
+
+  blockAuthor(storyId: string, options?: ApiRequestOptions) {
+    return this.requestData(`/discovery/stories/${encodeURIComponent(storyId)}/block-author`, {
+      method: 'PUT',
+    }, (data): data is { blocked: true } => isRecord(data) && data.blocked === true, options);
+  }
+
+  listBlocks(page: number, options?: ApiRequestOptions) {
+    return this.requestData(`/discovery/blocks?page=${page}`, { method: 'GET' }, isDiscoveryBlocksPage, options);
+  }
+
+  unblock(blockId: string, options?: ApiRequestOptions) {
+    return this.requestData(`/discovery/blocks/${encodeURIComponent(blockId)}`, {
+      method: 'DELETE',
+    }, (data): data is { blocked: false } => isRecord(data) && data.blocked === false, options);
   }
 
   private async requestData<T>(

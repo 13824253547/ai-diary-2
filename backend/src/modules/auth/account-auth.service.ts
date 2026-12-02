@@ -491,6 +491,7 @@ export class AccountAuthService implements OnModuleInit {
         where: { OR: [{ ownerUserId: userId }, { email: account.email }] },
       });
       await tx.accountSession.deleteMany({ where: { userId } });
+      await tx.authRateLimit.deleteMany({ where: { id: { in: [`discovery:report:${userId}`, `discovery:block:${userId}`] } } });
       await tx.userAccount.delete({ where: { id: userId } });
       return true;
     });

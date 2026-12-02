@@ -40,9 +40,9 @@ describe('PhotosController', () => {
     };
     const scopedController = new PhotosController(assets as never);
 
-    await scopedController.readDiscoveryPhotoByQuery('story-1', 'asset/L0/001');
+    await scopedController.readDiscoveryPhotoByQuery('story-1', 'asset/L0/001', 'viewer');
 
-    expect(assets.readDiscoveryPhotoCopy).toHaveBeenCalledWith('story-1', 'asset/L0/001');
+    expect(assets.readDiscoveryPhotoCopy).toHaveBeenCalledWith('story-1', 'asset/L0/001', 'viewer');
   });
 
   test('validates photo query parameters after the auth guard supplies an account', async () => {

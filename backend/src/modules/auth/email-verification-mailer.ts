@@ -24,6 +24,10 @@ export class EmailVerificationMailer {
     );
   }
 
+  async sendModerationNotice(email: string, reportId: string) {
+    await this.send(email, 'AI旅行日记收到内容举报', reportId);
+  }
+
   private async send(email: string, subject: string, text: string, html?: string) {
     const user = process.env.SMTP_USER?.trim();
     const password = process.env.SMTP_PASSWORD;

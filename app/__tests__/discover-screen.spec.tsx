@@ -9,6 +9,7 @@ const mockSetLike = jest.fn();
 
 jest.mock('expo-router', () => ({
   useRouter: () => mockRouter,
+  useFocusEffect: (callback: () => (() => void) | undefined) => require('react').useEffect(callback, [callback]),
 }));
 
 jest.mock('../../src/store/adapters/backend-discovery-adapter', () => ({
@@ -81,7 +82,7 @@ describe('Discover screen categories', () => {
         keyword: undefined,
         page: 1,
         pageSize: 20,
-      });
+      }, { signal: expect.any(AbortSignal) });
     });
     expect(screen.getByRole('tab', { name: '最新' }).props.accessibilityState.selected).toBe(true);
     expect(screen.getByRole('tab', { name: '同城' }).props.accessibilityState.selected).toBe(false);
@@ -102,7 +103,7 @@ describe('Discover screen categories', () => {
         keyword: undefined,
         page: 1,
         pageSize: 20,
-      });
+      }, { signal: expect.any(AbortSignal) });
     });
   });
 
@@ -144,7 +145,7 @@ describe('Discover screen categories', () => {
 
     const screen = await render(<DiscoverScreen />);
     await waitFor(() => {
-      expect(screen.getByLabelText('公开故事图片测试封面').props.source).toMatchObject({
+      expect(screen.getByLabelText('公开故事图片测试封面').props.source[0]).toMatchObject({
         uri: expect.stringContaining('/photos/discovery/story-image-1/photo-content?photoId=photo-1'),
         headers: expect.objectContaining({
           Authorization: 'Bearer discovery-test-token',

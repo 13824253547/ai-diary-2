@@ -26,6 +26,7 @@ const allowedEnvironmentKeys = [
   'AI_PROVIDER_TIMEOUT_MS', 'AI_PROVIDER_MAX_ATTEMPTS', 'AI_PROVIDER_RESPONSE_FORMAT',
   'AI_PROVIDER_GENERATION_TEMPERATURE', 'AI_PROVIDER_REWRITE_TEMPERATURE',
   'SMTP_HOST', 'SMTP_PORT', 'SMTP_USER', 'SMTP_PASSWORD', 'SMTP_FROM',
+  'MODERATION_NOTIFY_EMAIL',
 ];
 
 function shellQuote(value) {
@@ -161,9 +162,10 @@ function ssh(target, command, options) {
   return run('ssh', sshArgs(target, command), options);
 }
 
-function remoteAction(target, action, release, archiveSha = '', nginxSha = '', backendEnvSha = '', options) {
-  const args = [action, release, archiveSha, nginxSha, backendEnvSha].map(shellQuote).join(' ');
-  return ssh(target, `sudo -n bash -s -- ${args}`, { input: remoteScript, ...options });
+function remoteAction(target, action, release, archiveSha = '', nginxSha = '', backendEnvSha = '', options = {}) {
+  const { migrationSha = '', ...runOptions } = options;
+  const args = [action, release, archiveSha, nginxSha, backendEnvSha, migrationSha].map(shellQuote).join(' ');
+  return ssh(target, `sudo -n bash -s -- ${args}`, { input: remoteScript, ...runOptions });
 }
 
 function uploadProgress(total, report = console.log, now = Date.now) {
@@ -284,11 +286,16 @@ print('Isolated configuration prepared; secret values not displayed.')
 async function main() {
   const args = process.argv.slice(2);
   if (args.includes('--help') || args.length === 0) {
-    console.log('Usage: npm run deploy:backend -- --confirm-live');
+    console.log('Usage: npm run deploy:backend -- --confirm-live [--apply-discovery-migration]');
     console.log('Builds locally, deploys an isolated account backend, and switches the existing API proxy.');
     return;
   }
-  if (args.length !== 1 || args[0] !== '--confirm-live') throw new Error('Explicit --confirm-live is required.');
+  if (args[0] !== '--confirm-live' || args.length > 2 || (args.length === 2 && args[1] !== '--apply-discovery-migration')) {
+    throw new Error('Explicit --confirm-live is required; only --apply-discovery-migration may follow it.');
+  }
+  const migrationSha = args.length === 2
+    ? crypto.createHash('sha256').update(fs.readFileSync(path.join(backend, 'prisma/migrations/20261130000000_discovery_moderation/migration.sql'))).digest('hex')
+    : '';
   validatePrismaVersions(
     JSON.parse(fs.readFileSync(path.join(backend, 'package-lock.json'), 'utf8')),
     JSON.parse(fs.readFileSync(path.join(backend, 'deployment/migration/package-lock.json'), 'utf8')),
@@ -301,7 +308,9 @@ async function main() {
   const target = process.env.DEPLOY_SSH_TARGET || deployConfig.DEPLOY_SSH_TARGET || 'ubuntu@152.32.225.67';
   if (!validTarget(target)) throw new Error('DEPLOY_SSH_TARGET must be an SSH alias or user@host target.');
   const localEnvPath = path.join(backend, '.env');
-  const values = productionValues(dotenv.parse(fs.readFileSync(localEnvPath, 'utf8')));
+  const localValues = dotenv.parse(fs.readFileSync(localEnvPath, 'utf8'));
+  if (process.env.MODERATION_NOTIFY_EMAIL) localValues.MODERATION_NOTIFY_EMAIL = process.env.MODERATION_NOTIFY_EMAIL;
+  const values = productionValues(localValues);
   const release = `r${new Date().toISOString().replace(/\D/g, '').slice(0, 14)}-${crypto.randomBytes(4).toString('hex')}`;
   const tag = `orange-glow-account-backend:${release}`;
   const archiveDir = fs.mkdtempSync(path.join(os.tmpdir(), 'orange-glow-deploy-'));
@@ -382,7 +391,7 @@ async function main() {
       await uploadFile(target, archive, remoteArchive, true);
     }
     console.log('[5/6] Verifying the complete archive and activating the new release...');
-    remoteAction(target, 'activate', release, archiveSha, nginxSha, backendEnvSha);
+    remoteAction(target, 'activate', release, archiveSha, nginxSha, backendEnvSha, { migrationSha });
     console.log(`[6/6] Release ${release} deployed. SMTP delivery and real-device acceptance remain separate.`);
   } finally {
     if (locked) {
