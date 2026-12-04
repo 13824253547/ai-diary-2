@@ -2,6 +2,7 @@ import React from 'react';
 import { fireEvent, render, waitFor } from '@testing-library/react-native';
 import { Linking } from 'react-native';
 import ProfileScreen from '../(tabs)/profile';
+import AccountScreen from '../profile/account';
 import { createTestStore } from '../../src/test-utils/create-test-store';
 import { useAppStore } from '../../src/store/use-app-store';
 import type { AppStore } from '../../src/store/use-app-store';
@@ -23,10 +24,11 @@ jest.mock('expo-router', () => ({
 }));
 
 jest.mock('../../src/components/layout/screen', () => ({
-  Screen: ({ children, footer }: { children: React.ReactNode; footer?: React.ReactNode }) => {
+  Screen: ({ children, header, footer }: { children: React.ReactNode; header?: React.ReactNode; footer?: React.ReactNode }) => {
     const { View } = require('react-native');
     return (
       <View>
+        {header}
         {children}
         {footer}
       </View>
@@ -170,10 +172,29 @@ describe('Profile screen monthly entry', () => {
     openURL.mockRestore();
   });
 
-  test('opens password change from the personal profile', async () => {
+  test('opens account settings without exposing separate account actions on the profile', async () => {
     const screen = await render(<ProfileScreen />);
+    for (const name of ['修改密码', '退出登录', '注销账号']) {
+      expect(screen.queryByRole('button', { name })).toBeNull();
+    }
+    await fireEvent.press(screen.getByRole('button', { name: '账号管理' }));
+    expect(mockRouter.push).toHaveBeenCalledWith('/profile/account');
+  });
+
+  test('opens password change from account settings', async () => {
+    const screen = await render(<AccountScreen />);
     await fireEvent.press(screen.getByRole('button', { name: '修改密码' }));
     expect(mockRouter.push).toHaveBeenCalledWith('/profile/change-password');
+  });
+
+  test('returns to account settings and clears the password after cancelling deletion', async () => {
+    const screen = await render(<AccountScreen />);
+    await fireEvent.press(screen.getByRole('button', { name: '注销账号' }));
+    await fireEvent.changeText(screen.getByLabelText('注销确认密码'), 'secret-pass-123');
+    await fireEvent.press(screen.getByRole('button', { name: '暂不注销' }));
+    expect(screen.queryByLabelText('注销确认密码')).toBeNull();
+    await fireEvent.press(screen.getByRole('button', { name: '注销账号' }));
+    expect(screen.getByLabelText('注销确认密码').props.value).toBe('');
   });
 
   test('requires a password and email code before requesting account deletion', async () => {
@@ -183,9 +204,13 @@ describe('Profile screen monthly entry', () => {
       maskedEmail: 'd***@perspectivar.com',
     });
     const deleteAccount = jest.spyOn(accountAuth, 'deleteAccount').mockResolvedValue({ cleanupPending: false });
-    const screen = await render(<ProfileScreen />);
+    const screen = await render(<AccountScreen />);
 
     await fireEvent.press(screen.getByRole('button', { name: '注销账号' }));
+    expect(screen.getByText('永久注销账号')).toBeTruthy();
+    expect(requestCode).not.toHaveBeenCalled();
+    await fireEvent.press(screen.getByRole('button', { name: '确认永久注销' }));
+    expect(deleteAccount).not.toHaveBeenCalled();
     await fireEvent.changeText(screen.getByLabelText('注销确认密码'), 'secret-pass-123');
     await fireEvent.press(screen.getByRole('button', { name: '发送邮箱验证码' }));
 

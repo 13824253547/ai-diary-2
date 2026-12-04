@@ -11,6 +11,7 @@ import { colors } from '../../src/theme/tokens';
 export default function ForgotPasswordScreen() {
   const router = useRouter();
   const captcha = useRef<PuzzleCaptchaHandle>(null);
+  const sendPending = useRef(false);
   const [email, setEmail] = useState('');
   const [emailCode, setEmailCode] = useState('');
   const [challengeId, setChallengeId] = useState('');
@@ -19,22 +20,25 @@ export default function ForgotPasswordScreen() {
   const [done, setDone] = useState(false);
   const [notice, setNotice] = useState('');
   const [error, setError] = useState('');
+  const [sendError, setSendError] = useState('');
   const cooldown = useEmailCodeCooldown(`reset:${email.trim().toLowerCase()}`);
 
   const sendCode = async () => {
-    if (busy || sending || cooldown.remaining > 0) return;
+    if (busy || sendPending.current || cooldown.remaining > 0) return;
     const normalizedEmail = email.trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
-      setError('请输入有效邮箱地址。');
+      setSendError('请输入有效邮箱地址。');
       return;
     }
     const proof = captcha.current?.getProof();
     if (!proof) {
-      setError('请先完成图形验证。');
+      setSendError('请先完成图形验证。');
       return;
     }
+    sendPending.current = true;
     setSending(true);
     setError('');
+    setSendError('');
     setNotice('');
     setChallengeId('');
     setEmailCode('');
@@ -47,10 +51,14 @@ export default function ForgotPasswordScreen() {
       if (caught instanceof AccountAuthError && caught.code === 'email_code_cooldown' && caught.retryAfterSeconds) {
         cooldown.start(caught.retryAfterSeconds);
       }
-      setError(caught instanceof AccountAuthError ? caught.message : '验证码发送失败，请重试。');
+      setSendError(caught instanceof AccountAuthError ? caught.message : '验证码发送失败，请重试。');
     } finally {
-      await captcha.current?.refresh();
-      setSending(false);
+      try {
+        await captcha.current?.refresh();
+      } finally {
+        sendPending.current = false;
+        setSending(false);
+      }
     }
   };
 
@@ -96,6 +104,7 @@ export default function ForgotPasswordScreen() {
               setChallengeId('');
               setEmailCode('');
               setNotice('');
+              setSendError('');
             }}
             placeholder="注册邮箱"
             placeholderTextColor={colors.textMuted}
@@ -104,12 +113,13 @@ export default function ForgotPasswordScreen() {
           />
           <PuzzleCaptcha ref={captcha} purpose="reset" />
           <Button
-            label={cooldown.remaining > 0 ? `${cooldown.remaining}秒后重新发送` : challengeId ? '重新发送邮箱验证码' : '发送邮箱验证码'}
+            label={cooldown.remaining > 0 ? `${cooldown.remaining}秒后重新发送` : sending ? '正在发送验证码' : challengeId ? '重新发送邮箱验证码' : '发送邮箱验证码'}
             onPress={() => void sendCode()}
             disabled={busy || sending || cooldown.remaining > 0}
             loading={sending}
             loadingLabel="正在发送验证码"
           />
+          {sendError ? <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.error}>{sendError}</Text> : null}
           <TextInput
             accessibilityLabel="邮箱验证码"
             editable={!busy && !sending}

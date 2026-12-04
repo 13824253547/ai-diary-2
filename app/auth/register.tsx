@@ -15,6 +15,7 @@ import { colors } from '../../src/theme/tokens';
 export default function RegisterScreen() {
   const router = useRouter();
   const captcha = useRef<PuzzleCaptchaHandle>(null);
+  const sendPending = useRef(false);
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [emailCode, setEmailCode] = useState('');
@@ -29,7 +30,7 @@ export default function RegisterScreen() {
   const cooldown = useEmailCodeCooldown(`register:${email.trim().toLowerCase()}`);
 
   const sendEmailCode = async () => {
-    if (busy || sendingCode || cooldown.remaining > 0) return;
+    if (busy || sendPending.current || cooldown.remaining > 0) return;
     const normalizedEmail = email.trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
       setEmailCodeError('请输入有效邮箱地址。');
@@ -40,6 +41,7 @@ export default function RegisterScreen() {
       setEmailCodeError('请先完成图形验证。');
       return;
     }
+    sendPending.current = true;
     setSendingCode(true);
     setError('');
     setEmailCodeError('');
@@ -53,7 +55,6 @@ export default function RegisterScreen() {
       cooldown.start();
       setEmailCode('');
       setEmailCodeMessage(`验证码已发送至 ${normalizedEmail}，10分钟内有效。重发前需再次完成图形验证。`);
-      await captcha.current?.refresh();
     } catch (caught) {
       if (caught instanceof AccountAuthError && caught.code === 'email_code_cooldown' && caught.retryAfterSeconds) {
         cooldown.start(caught.retryAfterSeconds);
@@ -64,9 +65,13 @@ export default function RegisterScreen() {
         setEmailCodeMessage('');
       }
       setEmailCodeError(caught instanceof AccountAuthError ? caught.message : '验证码发送失败，请重试。');
-      await captcha.current?.refresh();
     } finally {
-      setSendingCode(false);
+      try {
+        await captcha.current?.refresh();
+      } finally {
+        sendPending.current = false;
+        setSendingCode(false);
+      }
     }
   };
 
@@ -167,13 +172,13 @@ export default function RegisterScreen() {
         />
         <PuzzleCaptcha ref={captcha} purpose="register" />
         <Button
-          label={cooldown.remaining > 0 ? `${cooldown.remaining}秒后重新发送` : emailChallengeId ? '重新发送邮箱验证码' : '发送邮箱验证码'}
+          label={cooldown.remaining > 0 ? `${cooldown.remaining}秒后重新发送` : sendingCode ? '正在发送验证码' : emailChallengeId ? '重新发送邮箱验证码' : '发送邮箱验证码'}
           onPress={() => void sendEmailCode()}
           disabled={busy || sendingCode || cooldown.remaining > 0}
           loading={sendingCode}
           loadingLabel="正在发送验证码"
         />
-        {emailCodeError ? <Text accessibilityLiveRegion="polite" style={styles.error}>{emailCodeError}</Text> : null}
+        {emailCodeError ? <Text accessibilityRole="alert" accessibilityLiveRegion="polite" style={styles.error}>{emailCodeError}</Text> : null}
         {emailCodeMessage ? <Text accessibilityLiveRegion="polite" style={styles.notice}>{emailCodeMessage}</Text> : null}
         <TextInput
           accessibilityLabel="邮箱验证码"
